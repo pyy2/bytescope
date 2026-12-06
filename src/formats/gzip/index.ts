@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'gzip',
   name: 'GZIP Stream',
   extensions: ['gz', 'tgz'],
-  tagline: 'Inspect member headers, compressed data and integrity fields',
+  tagline: 'Trace member flags, DEFLATE blocks and trailer checksums',
   detect,
   parse,
   Lens,
