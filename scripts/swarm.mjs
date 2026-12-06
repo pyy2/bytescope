@@ -22,7 +22,7 @@ function getBuiltSlugs() {
 }
 
 function parseArgs(argv) {
-  const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6-luna', merge: true };
+  const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6.2-astra', effort: 'low', merge: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--list') args.list = true;
@@ -30,6 +30,7 @@ function parseArgs(argv) {
     else if (a === '--formats') args.formats = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--concurrency') args.concurrency = Math.max(1, Number(argv[++i]) || 4);
     else if (a === '--model') args.model = argv[++i];
+    else if (a === '--effort') args.effort = argv[++i];
     else if (a === '--no-merge') args.merge = false;
   }
   return args;
@@ -65,7 +66,7 @@ function buildPrompt(spec) {
   ].join('\n');
 }
 
-function runWorker(spec, model) {
+function runWorker(spec, model, effort) {
   return new Promise((resolve) => {
     const wtPath = path.join(WORKTREES_DIR, spec.slug);
     const branch = `feat/format-${spec.slug}`;
@@ -89,6 +90,7 @@ function runWorker(spec, model) {
 
     const codexArgs = [
       'exec',
+      '--ignore-user-config',
       '-C',
       wtPath,
       '--add-dir',
@@ -98,7 +100,7 @@ function runWorker(spec, model) {
       '-s',
       'workspace-write',
       '-c',
-      'model_reasoning_effort="max"',
+      `model_reasoning_effort="${effort}"`,
       '--trust',
       '--ephemeral',
       '-o',
@@ -229,7 +231,7 @@ async function main() {
   const running = new Set();
 
   for (const spec of queue) {
-    const p = runWorker(spec, args.model).then((res) => {
+    const p = runWorker(spec, args.model, args.effort).then((res) => {
       running.delete(p);
       results.push(res);
     });
