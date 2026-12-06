@@ -24,9 +24,12 @@ function Preview({ bytes, entry }: { bytes: Uint8Array; entry: IconEntry }) {
     }
     parts.push(bytes.slice(offset, offset + size));
     const type = image.encoding === 'PNG' ? 'image/png' : 'image/x-icon';
+    if (typeof URL.createObjectURL !== 'function') return;
     const objectUrl = URL.createObjectURL(new Blob(parts, { type }));
     setUrl(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);
+    return () => {
+      if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objectUrl);
+    };
   }, [bytes, entry]);
 
   return url && failed !== url ? (
