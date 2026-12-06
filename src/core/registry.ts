@@ -112,13 +112,39 @@ export function getAllFormats(): FormatPlugin[] {
   return registeredFormats;
 }
 
+const HEURISTIC_IDS = new Set(['dns', 'bson', 'msgpack', 'cbor', 'protobuf']);
+
 export function detectFormat(bytes: Uint8Array, fileName?: string): FormatPlugin {
+  const ext = fileName?.includes('.') ? fileName.split('.').pop()?.toLowerCase() : undefined;
+
+  if (ext) {
+    for (const fmt of registeredFormats) {
+      if (!fmt.extensions.includes(ext)) continue;
+      try {
+        if (fmt.detect(bytes, fileName)) return fmt;
+      } catch {
+        // Ignore plugin detect errors
+      }
+    }
+  }
+
   for (const fmt of registeredFormats) {
+    if (HEURISTIC_IDS.has(fmt.id)) continue;
     try {
       if (fmt.detect(bytes, fileName)) return fmt;
     } catch {
       // Never let a single plugin's detect() crash detection
     }
   }
+
+  for (const fmt of registeredFormats) {
+    if (!HEURISTIC_IDS.has(fmt.id)) continue;
+    try {
+      if (fmt.detect(bytes, fileName)) return fmt;
+    } catch {
+      // Ignore heuristic detect errors
+    }
+  }
+
   return rawBinaryFormat;
 }

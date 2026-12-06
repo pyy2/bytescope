@@ -11,6 +11,7 @@ interface LoadedFile {
   fileName: string;
   bytes: Uint8Array;
   sampleKey: string | null;
+  formatHint: string | null;
 }
 
 export const App: React.FC = () => {
@@ -35,17 +36,33 @@ export const App: React.FC = () => {
         fileName: first.sample.fileName,
         bytes: first.sample.build(),
         sampleKey: first.key,
+        formatHint: first.formatId,
       };
     }
-    return { fileName: 'empty.bin', bytes: new Uint8Array(0), sampleKey: null };
+    return { fileName: 'empty.bin', bytes: new Uint8Array(0), sampleKey: null, formatHint: null };
   });
 
+  const [sampleFilter, setSampleFilter] = useState('');
   const [isDragging, setIsDragging] = useState(false);
 
-  const plugin = useMemo(
-    () => detectFormat(loaded.bytes, loaded.fileName),
-    [loaded.bytes, loaded.fileName],
-  );
+  const visibleSamples = useMemo(() => {
+    const q = sampleFilter.trim().toLowerCase();
+    if (!q) return allSamples;
+    return allSamples.filter(
+      (item) =>
+        item.sample.fileName.toLowerCase().includes(q) ||
+        item.formatName.toLowerCase().includes(q) ||
+        item.formatId.toLowerCase().includes(q),
+    );
+  }, [allSamples, sampleFilter]);
+
+  const plugin = useMemo(() => {
+    if (loaded.formatHint) {
+      const hinted = formats.find((f) => f.id === loaded.formatHint);
+      if (hinted) return hinted;
+    }
+    return detectFormat(loaded.bytes, loaded.fileName);
+  }, [formats, loaded.bytes, loaded.fileName, loaded.formatHint]);
 
   const parsed = useMemo(
     () => plugin.parse(loaded.bytes, loaded.fileName),
@@ -75,6 +92,7 @@ export const App: React.FC = () => {
       fileName: found.sample.fileName,
       bytes: found.sample.build(),
       sampleKey: found.key,
+      formatHint: found.formatId,
     });
     setSelection({ regionId: null, activeBytes: [], hoverByte: null });
   };
@@ -85,21 +103,22 @@ export const App: React.FC = () => {
       fileName: file.name,
       bytes: new Uint8Array(buf),
       sampleKey: null,
+      formatHint: null,
     });
     setSelection({ regionId: null, activeBytes: [], hoverByte: null });
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const currentIdx = allSamples.findIndex((s) => s.key === loaded.sampleKey);
-    if (currentIdx === -1) return;
+    const currentIdx = visibleSamples.findIndex((s) => s.key === loaded.sampleKey);
+    if (currentIdx === -1 || visibleSamples.length === 0) return;
     let nextIdx = currentIdx;
-    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % allSamples.length;
-    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + allSamples.length) % allSamples.length;
+    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % visibleSamples.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + visibleSamples.length) % visibleSamples.length;
     else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = allSamples.length - 1;
+    else if (e.key === 'End') nextIdx = visibleSamples.length - 1;
     else return;
     e.preventDefault();
-    loadSample(allSamples[nextIdx].key);
+    loadSample(visibleSamples[nextIdx].key);
     const btn = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx];
     btn?.focus();
   };
@@ -163,29 +182,44 @@ export const App: React.FC = () => {
         aria-label="Built-in sample files"
         className="border-b border-[var(--border)] bg-[var(--surface)] px-4"
       >
-        <div
-          role="tablist"
-          aria-label="Sample binary specimens"
-          onKeyDown={handleTabKeyDown}
-          className="max-w-7xl mx-auto flex items-center gap-1 overflow-x-auto whitespace-nowrap"
-        >
-          {allSamples.map((item) => {
-            const isSelected = loaded.sampleKey === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                id={`tab-${item.key}`}
-                aria-selected={isSelected}
-                tabIndex={isSelected ? 0 : -1}
-                onClick={() => loadSample(item.key)}
-                className="px-3 py-2 text-xs font-mono cursor-pointer shrink-0"
-              >
-                {item.sample.fileName}
-              </button>
-            );
-          })}
+        <div className="max-w-7xl mx-auto flex items-center gap-3">
+          <div className="shrink-0 py-1.5">
+            <label htmlFor="format-filter" className="sr-only">
+              Filter sample files
+            </label>
+            <input
+              id="format-filter"
+              type="search"
+              value={sampleFilter}
+              onChange={(e) => setSampleFilter(e.target.value)}
+              placeholder={`Filter ${formats.length} formats...`}
+              className="w-36 sm:w-44 px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--surface-2)]"
+            />
+          </div>
+          <div
+            role="tablist"
+            aria-label="Sample binary specimens"
+            onKeyDown={handleTabKeyDown}
+            className="flex-1 flex items-center gap-1 overflow-x-auto whitespace-nowrap"
+          >
+            {visibleSamples.map((item) => {
+              const isSelected = loaded.sampleKey === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  id={`tab-${item.key}`}
+                  aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
+                  onClick={() => loadSample(item.key)}
+                  className="px-3 py-2 text-xs font-mono cursor-pointer shrink-0"
+                >
+                  {item.sample.fileName}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </nav>
 
