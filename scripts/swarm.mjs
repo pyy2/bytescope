@@ -22,7 +22,7 @@ function getBuiltSlugs() {
 }
 
 function parseArgs(argv) {
-  const args = { list: false, wave: null, formats: null, concurrency: 4, model: null, merge: true };
+  const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6-luna', merge: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--list') args.list = true;
@@ -59,6 +59,7 @@ function buildPrompt(spec) {
     `- Do NOT run git add or git commit; leave your files in src/formats/${spec.slug}/ uncommitted so the harness can verify and commit them.`,
     `- Magic / extensions: ${spec.magic} | extensions: ${spec.extensions.join(', ')}.`,
     `- Focus areas & visual lens: ${spec.focus}.`,
+    `- Write clean, readable multi-line TypeScript/TSX (do not minify onto single lines) with a rich, interactive SVG/visual Lens.`,
     `- Include at least 2 SampleFixture builders (1 clean canonical specimen + 1 forensic/corrupt/bloated edge-case specimen).`,
     `- Run "./node_modules/.bin/vitest run src/formats/${spec.slug}" and "./node_modules/.bin/tsc --noEmit" and ensure both pass with 0 errors before finishing.`,
   ].join('\n');
@@ -83,14 +84,21 @@ function runWorker(spec, model) {
       fs.symlinkSync(path.join(ROOT, 'node_modules'), wtNodeModules, 'dir');
     }
 
+    const viteTempDir = path.join(ROOT, 'node_modules', '.vite-temp');
+    fs.mkdirSync(viteTempDir, { recursive: true });
+
     const codexArgs = [
       'exec',
       '-C',
       wtPath,
       '--add-dir',
       path.join(ROOT, '.git'),
+      '--add-dir',
+      viteTempDir,
       '-s',
       'workspace-write',
+      '-c',
+      'model_reasoning_effort="xhigh"',
       '--trust',
       '--ephemeral',
       '-o',
