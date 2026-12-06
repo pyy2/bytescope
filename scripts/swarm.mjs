@@ -56,10 +56,11 @@ function buildPrompt(spec) {
     `Read AGENTS.md and src/formats/wasm/ as a reference before writing code.`,
     `Requirements:`,
     `- Strictly create/edit files ONLY inside src/formats/${spec.slug}/ (index.ts, parser.ts, Lens.tsx, sample.ts, __tests__/parser.test.ts).`,
+    `- Do NOT run git add or git commit; leave your files in src/formats/${spec.slug}/ uncommitted so the harness can verify and commit them.`,
     `- Magic / extensions: ${spec.magic} | extensions: ${spec.extensions.join(', ')}.`,
     `- Focus areas & visual lens: ${spec.focus}.`,
     `- Include at least 2 SampleFixture builders (1 clean canonical specimen + 1 forensic/corrupt/bloated edge-case specimen).`,
-    `- Run "npx vitest run src/formats/${spec.slug}" and "npx tsc --noEmit" and ensure both pass with 0 errors before finishing.`,
+    `- Run "./node_modules/.bin/vitest run src/formats/${spec.slug}" and "./node_modules/.bin/tsc --noEmit" and ensure both pass with 0 errors before finishing.`,
   ].join('\n');
 }
 
@@ -68,12 +69,19 @@ function runWorker(spec, model) {
     const wtPath = path.join(WORKTREES_DIR, spec.slug);
     const branch = `feat/format-${spec.slug}`;
     const summaryFile = path.join(WORKTREES_DIR, `${spec.slug}.summary.txt`);
+    const logFile = path.join(WORKTREES_DIR, `${spec.slug}.log`);
+    const startedAt = Date.now();
 
     fs.mkdirSync(WORKTREES_DIR, { recursive: true });
     if (fs.existsSync(wtPath)) {
       execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: ROOT, stdio: 'ignore' });
     }
     execFileSync('git', ['worktree', 'add', '-B', branch, wtPath, 'main'], { cwd: ROOT, stdio: 'pipe' });
+
+    const wtNodeModules = path.join(wtPath, 'node_modules');
+    if (!fs.existsSync(wtNodeModules)) {
+      fs.symlinkSync(path.join(ROOT, 'node_modules'), wtNodeModules, 'dir');
+    }
 
     const codexArgs = [
       'exec',
@@ -83,6 +91,7 @@ function runWorker(spec, model) {
       path.join(ROOT, '.git'),
       '-s',
       'workspace-write',
+      '--trust',
       '--ephemeral',
       '-o',
       summaryFile,
@@ -90,41 +99,65 @@ function runWorker(spec, model) {
     if (model) codexArgs.push('-m', model);
     codexArgs.push(buildPrompt(spec));
 
-    console.log(`[start] ${spec.slug} -> ${branch}`);
+    console.log(`[start] ${spec.slug} -> ${branch} (log: .worktrees/${spec.slug}.log)`);
+    const logStream = fs.createWriteStream(logFile);
     const child = spawn(CODEX_BIN, codexArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    let stderrTail = '';
+    child.stdout.pipe(logStream);
+    child.stderr.on('data', (d) => {
+      const s = d.toString();
+      logStream.write(s);
+      stderrTail = (stderrTail + s).slice(-1000);
+    });
 
     child.on('close', (code) => {
+      logStream.end();
+      const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
       if (code !== 0) {
-        console.error(`[fail]  ${spec.slug} (codex exit ${code})`);
-        return resolve({ slug: spec.slug, ok: false, reason: stderr.slice(-400) || `exit ${code}` });
+        console.error(`[fail]  ${spec.slug} (${elapsedSec}s, codex exit ${code})`);
+        return resolve({ slug: spec.slug, ok: false, reason: stderrTail || `exit ${code}` });
       }
 
       try {
-        const statusOut = execFileSync('git', ['status', '--porcelain'], { cwd: wtPath, encoding: 'utf8' }).trim();
-        const files = statusOut
+        const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
+          cwd: wtPath,
+          encoding: 'utf8',
+        }).trim();
+        const uncommitted = statusOut
           .split('\n')
           .filter(Boolean)
           .map((line) => line.slice(3).trim());
-        const illegal = files.filter((f) => !f.startsWith(`src/formats/${spec.slug}/`));
-        if (files.length === 0 || illegal.length > 0) {
-          throw new Error(`Isolation check failed. Files: ${files.join(', ')}`);
+
+        const committedOut = execFileSync('git', ['diff', '--name-only', 'main...HEAD'], {
+          cwd: wtPath,
+          encoding: 'utf8',
+        }).trim();
+        const committed = committedOut.split('\n').filter(Boolean);
+
+        const allTouched = [...new Set([...uncommitted, ...committed])];
+        const illegal = allTouched.filter((f) => !f.startsWith(`src/formats/${spec.slug}/`));
+        if (allTouched.length === 0 || illegal.length > 0) {
+          throw new Error(`Isolation check failed. Touched: ${allTouched.join(', ') || '(none)'}`);
         }
 
-        execFileSync('npx', ['vitest', 'run', `src/formats/${spec.slug}`], { cwd: wtPath, stdio: 'pipe' });
-        execFileSync('npx', ['tsc', '--noEmit'], { cwd: wtPath, stdio: 'pipe' });
+        const vitestBin = path.join(wtPath, 'node_modules', '.bin', 'vitest');
+        const tscBin = path.join(wtPath, 'node_modules', '.bin', 'tsc');
+        execFileSync(vitestBin, ['run', `src/formats/${spec.slug}`], { cwd: wtPath, stdio: 'pipe' });
+        execFileSync(tscBin, ['--noEmit'], { cwd: wtPath, stdio: 'pipe' });
 
-        execFileSync('git', ['add', `src/formats/${spec.slug}`], { cwd: wtPath, stdio: 'pipe' });
-        execFileSync('git', ['commit', '-m', `feat(${spec.slug}): add ${spec.name} binary dissector and visual lens`], {
-          cwd: wtPath,
-          stdio: 'pipe',
-        });
+        if (uncommitted.length > 0) {
+          execFileSync('git', ['add', `src/formats/${spec.slug}`], { cwd: wtPath, stdio: 'pipe' });
+          execFileSync(
+            'git',
+            ['commit', '-m', `feat(${spec.slug}): add ${spec.name} binary dissector and visual lens`],
+            { cwd: wtPath, stdio: 'pipe' },
+          );
+        }
 
-        console.log(`[pass]  ${spec.slug} (${files.length} files verified & committed on ${branch})`);
-        resolve({ slug: spec.slug, branch, wtPath, ok: true });
+        console.log(`[pass]  ${spec.slug} (${elapsedSec}s, ${allTouched.length} files verified & committed on ${branch})`);
+        resolve({ slug: spec.slug, branch, wtPath, ok: true, elapsedSec });
       } catch (err) {
-        console.error(`[fail]  ${spec.slug}: ${err.message}`);
+        console.error(`[fail]  ${spec.slug} (${elapsedSec}s): ${err.message}`);
         resolve({ slug: spec.slug, ok: false, reason: err.message });
       }
     });
@@ -183,7 +216,12 @@ async function main() {
   }
 
   console.log(`\nSwarm complete: ${passed.length} passed, ${failed.length} failed.`);
-  if (failed.length > 0) process.exitCode = 1;
+  if (failed.length > 0) {
+    for (const f of failed) {
+      console.error(`  - ${f.slug}: ${f.reason}`);
+    }
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err) => {
