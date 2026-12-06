@@ -1,20 +1,29 @@
 import React from 'react';
 import { cleanup, render } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { getAllFormats } from '../registry';
 
-describe('all 35 format plugins end-to-end integration', () => {
+beforeAll(() => {
+  if (typeof URL.createObjectURL !== 'function') {
+    URL.createObjectURL = () => 'blob:mock';
+  }
+  if (typeof URL.revokeObjectURL !== 'function') {
+    URL.revokeObjectURL = () => {};
+  }
+});
+
+describe('all 51 format plugins end-to-end integration & truncation fuzzing', () => {
   const formats = getAllFormats();
 
-  it('auto-discovers all 35 format plugins via import.meta.glob', () => {
-    expect(formats.length).toBe(35);
+  it('auto-discovers all 51 format plugins via import.meta.glob', () => {
+    expect(formats.length).toBe(51);
   });
 
   it('builds, parses valid byte bounds, and renders every Lens across all built-in samples', () => {
     let totalSamples = 0;
 
     for (const fmt of formats) {
-      expect(fmt.samples.length).toBeGreaterThanOrEqual(1);
+      expect(fmt.samples.length, `${fmt.id} samples`).toBeGreaterThanOrEqual(1);
 
       for (const sample of fmt.samples) {
         totalSamples++;
@@ -49,6 +58,19 @@ describe('all 35 format plugins end-to-end integration', () => {
       }
     }
 
-    expect(totalSamples).toBeGreaterThanOrEqual(65);
+    expect(totalSamples).toBeGreaterThanOrEqual(95);
+  });
+
+  it('survives arbitrary truncation slices across all 51 formats without throwing', () => {
+    for (const fmt of formats) {
+      const sample = fmt.samples[0];
+      const full = sample.build();
+      const cuts = [0, 1, 3, 7, 15, Math.floor(full.length / 2)];
+      for (const len of cuts) {
+        const slice = full.subarray(0, Math.min(len, full.length));
+        expect(() => fmt.detect(slice, sample.fileName), `${fmt.id} detect(${len})`).not.toThrow();
+        expect(() => fmt.parse(slice, sample.fileName), `${fmt.id} parse(${len})`).not.toThrow();
+      }
+    }
   });
 });
