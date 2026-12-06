@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  --bg-light: #f8fafc;
+  --bg-dark: #0b0f17;
+  --surface-light: #ffffff;
+  --surface-dark: #111827;
+  --surface-2-light: #f1f5f9;
+  --surface-2-dark: #1e293b;
+  --border-light: #cbd5e1;
+  --border-dark: #2a3548;
+  --text-light: #0f172a;
+  --text-dark: #f1f5f9;
+  --muted-light: #475569;
+  --muted-dark: #94a3b8;
+  --accent-light: #2563eb;
+  --accent-dark: #60a5fa;
+
+  --c1-light: #2563eb;
+  --c1-dark: #60a5fa;
+  --c2-light: #7c3aed;
+  --c2-dark: #a78bfa;
+  --c3-light: #0891b2;
+  --c3-dark: #22d3ee;
+  --c4-light: #059669;
+  --c4-dark: #34d399;
+  --c5-light: #d97706;
+  --c5-dark: #fbbf24;
+  --c6-light: #dc2626;
+  --c6-dark: #f87171;
+  --c7-light: #db2777;
+  --c7-dark: #f472b6;
+  --c8-light: #4f46e5;
+  --c8-dark: #818cf8;
+
+  --bg: var(--bg-light);
+  --surface: var(--surface-light);
+  --surface-2: var(--surface-2-light);
+  --border: var(--border-light);
+  --text: var(--text-light);
+  --muted: var(--muted-light);
+  --accent: var(--accent-light);
+  --c1: var(--c1-light);
+  --c2: var(--c2-light);
+  --c3: var(--c3-light);
+  --c4: var(--c4-light);
+  --c5: var(--c5-light);
+  --c6: var(--c6-light);
+  --c7: var(--c7-light);
+  --c8: var(--c8-light);
+
+  @media (prefers-color-scheme: dark) {
+    --bg: var(--bg-dark);
+    --surface: var(--surface-dark);
+    --surface-2: var(--surface-2-dark);
+    --border: var(--border-dark);
+    --text: var(--text-dark);
+    --muted: var(--muted-dark);
+    --accent: var(--accent-dark);
+    --c1: var(--c1-dark);
+    --c2: var(--c2-dark);
+    --c3: var(--c3-dark);
+    --c4: var(--c4-dark);
+    --c5: var(--c5-dark);
+    --c6: var(--c6-dark);
+    --c7: var(--c7-dark);
+    --c8: var(--c8-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg: light-dark(var(--bg-light), var(--bg-dark));
+    --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --text: light-dark(var(--text-light), var(--text-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --c1: light-dark(var(--c1-light), var(--c1-dark));
+    --c2: light-dark(var(--c2-light), var(--c2-dark));
+    --c3: light-dark(var(--c3-light), var(--c3-dark));
+    --c4: light-dark(var(--c4-light), var(--c4-dark));
+    --c5: light-dark(var(--c5-light), var(--c5-dark));
+    --c6: light-dark(var(--c6-light), var(--c6-dark));
+    --c7: light-dark(var(--c7-light), var(--c7-dark));
+    --c8: light-dark(var(--c8-light), var(--c8-dark));
+  }
+
+  accent-color: var(--accent);
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  margin: 0;
+  padding: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.isolated-pane {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px auto 640px;
+}
+
+@supports not (content-visibility: auto) {
+  .isolated-pane {
+    contain: layout style paint;
+  }
+}
+
+[role="tab"] {
+  position: relative;
+  color: var(--muted);
+}
+
+[role="tab"][aria-selected="true"] {
+  color: var(--text);
+}
+
+[role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--accent);
+}
+
+:where(button, a, input, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.region-tint-1 { background-color: color-mix(in oklab, var(--c1) 20%, transparent); }
+.region-tint-2 { background-color: color-mix(in oklab, var(--c2) 20%, transparent); }
+.region-tint-3 { background-color: color-mix(in oklab, var(--c3) 20%, transparent); }
+.region-tint-4 { background-color: color-mix(in oklab, var(--c4) 20%, transparent); }
+.region-tint-5 { background-color: color-mix(in oklab, var(--c5) 20%, transparent); }
+.region-tint-6 { background-color: color-mix(in oklab, var(--c6) 20%, transparent); }
+.region-tint-7 { background-color: color-mix(in oklab, var(--c7) 20%, transparent); }
+.region-tint-8 { background-color: color-mix(in oklab, var(--c8) 20%, transparent); }

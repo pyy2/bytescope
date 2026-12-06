@@ -1,0 +1,34 @@
+import type { SampleFixture } from '../../core/types';
+
+export const SQLITE_DEMO_BYTES = new Uint8Array([
+  0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+  0x00, 0x40, 0x01, 0x01,
+  0x0d, 0x00, 0x00, 0x00, 0x02, 0x00, 0x2c, 0x00,
+  0x00, 0x36, 0x00, 0x2c,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x08, 0x02, 0x03, 0x01, 0x17, 0x62, 0x6f, 0x62, 0x40, 0x78,
+  0x08, 0x01, 0x03, 0x01, 0x17, 0x61, 0x6e, 0x6e, 0x40, 0x78,
+]);
+
+export const sqliteSamples: SampleFixture[] = [
+  {
+    id: 'leaf-page',
+    name: 'SQLite Leaf B-Tree',
+    fileName: 'users.sqlite',
+    description: 'Compact 64-byte SQLite3 leaf table B-tree page with 2 indexed user cells.',
+    build: () => new Uint8Array(SQLITE_DEMO_BYTES),
+  },
+  {
+    id: 'trailing-polyglot',
+    name: 'SQLite + Trailing Data',
+    fileName: 'users-trailing.sqlite',
+    description: 'SQLite page with 16 unexpected trailing bytes appended after the page boundary.',
+    build: () => {
+      const out = new Uint8Array(SQLITE_DEMO_BYTES.length + 16);
+      out.set(SQLITE_DEMO_BYTES, 0);
+      const msg = new TextEncoder().encode('HIDDEN_PAYLOAD!!');
+      out.set(msg, SQLITE_DEMO_BYTES.length);
+      return out;
+    },
+  },
+];

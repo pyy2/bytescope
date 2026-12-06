@@ -1,0 +1,37 @@
+[
+  { "wave": 1, "slug": "png", "name": "PNG Image", "extensions": ["png"], "magic": "89 50 4E 47 0D 0A 1A 0A", "focus": "IHDR/PLTE/IDAT/tEXt/iTXt/IEND chunks, CRC32 check, metadata leak & trailing polyglot detector, interactive chunk timeline & channel lens" },
+  { "wave": 1, "slug": "jpeg", "name": "JPEG Image", "extensions": ["jpg", "jpeg"], "magic": "FF D8 FF", "focus": "SOI/APP0/APP1 EXIF GPS/DQT quantization tables/SOF0/DHT/SOS/EOI markers, EXIF privacy warning & DQT matrix visualizer" },
+  { "wave": 1, "slug": "gif", "name": "GIF Animation", "extensions": ["gif"], "magic": "GIF87a / GIF89a", "focus": "Logical Screen Descriptor, Global Color Table palette swatches, Graphic Control Extension frame delays & LZW blocks" },
+  { "wave": 1, "slug": "webp", "name": "WebP Image", "extensions": ["webp"], "magic": "RIFF....WEBP", "focus": "RIFF container chunks (VP8, VP8L, VP8X, ALPH, ANIM, EXIF, XMP) with lossless vs lossy bloat breakdown" },
+  { "wave": 1, "slug": "mp4", "name": "MP4 / ISO BMFF", "extensions": ["mp4", "m4a", "mov"], "magic": "ftyp box", "focus": "ISO BMFF atom tree (ftyp, moov, mvhd, trak, mdia, stbl, mdat), streaming fast-start check (moov before mdat warning) & atom timeline" },
+  { "wave": 1, "slug": "wav", "name": "WAV Audio", "extensions": ["wav"], "magic": "RIFF....WAVE", "focus": "RIFF/fmt /data/LIST chunks, sample rate/bit depth/channel decoder & interactive SVG PCM waveform synced to byte offsets" },
+  { "wave": 1, "slug": "midi", "name": "MIDI Sequence", "extensions": ["mid", "midi"], "magic": "MThd", "focus": "MThd header & MTrk variable-length delta-time events, note-on/off decoder & interactive piano-roll SVG lens" },
+  { "wave": 1, "slug": "mp3", "name": "MP3 Audio", "extensions": ["mp3"], "magic": "ID3 or FF FB sync", "focus": "ID3v2 tag frames (TIT2, TPE1, APIC album-art bloat check) + MPEG audio frame sync/bitrate/sample-rate timeline" },
+
+  { "wave": 2, "slug": "zip", "name": "ZIP Archive", "extensions": ["zip", "jar", "docx"], "magic": "50 4B 03 04", "focus": "Local File Headers, Central Directory, EOCD record, polyglot prefix/suffix detection & compression ratio zip-bomb warning" },
+  { "wave": 2, "slug": "gzip", "name": "GZIP Stream", "extensions": ["gz", "tgz"], "magic": "1F 8B", "focus": "RFC 1952 header flags (FEXTRA, FNAME, FCOMMENT, FHCRC), OS byte, DEFLATE payload & CRC32/ISIZE trailer" },
+  { "wave": 2, "slug": "tar", "name": "TAR Archive", "extensions": ["tar"], "magic": "ustar @ 0x101", "focus": "512-byte USTAR header blocks, octal permissions/size/mtime/checksum validation & block alignment map" },
+  { "wave": 2, "slug": "pdf", "name": "PDF Document", "extensions": ["pdf"], "magic": "%PDF-", "focus": "Header version, indirect objects (N 0 obj), streams, xref table, trailer & unredacted/metadata forensics lens" },
+  { "wave": 2, "slug": "elf", "name": "ELF Executable", "extensions": ["elf", "so", "o"], "magic": "7F 45 4C 46", "focus": "ELF64 header (ABI, machine, entry point), Program Headers (PT_LOAD) & Section Headers (.text, .rodata, .symtab) memory map" },
+  { "wave": 2, "slug": "macho", "name": "Mach-O Binary", "extensions": ["dylib", "macho"], "magic": "CF FA ED FE / CA FE BA BE", "focus": "64-bit Mach-O & Universal Fat headers, CPU arch slices, LC_SEGMENT_64 & LC_LOAD_DYLIB load command map" },
+  { "wave": 2, "slug": "pe", "name": "PE / Windows EXE", "extensions": ["exe", "dll"], "magic": "4D 5A (MZ)", "focus": "DOS MZ stub, e_lfanew pointer to PE\\0\\0 COFF header, Optional Header & section table (.text, .rdata, .rsrc)" },
+  { "wave": 2, "slug": "dex", "name": "Android DEX", "extensions": ["dex"], "magic": "dex\\n035\\0", "focus": "DEX header, Adler32/SHA-1 fields, string/type/proto/field/method ID pool map" },
+
+  { "wave": 3, "slug": "parquet", "name": "Apache Parquet", "extensions": ["parquet"], "magic": "PAR1 header & footer", "focus": "Header/footer PAR1 magic, footer length uint32, Row Group / Column Chunk / Dictionary page layout & bloat breakdown" },
+  { "wave": 3, "slug": "arrow", "name": "Apache Arrow IPC", "extensions": ["arrow", "ipc", "feather"], "magic": "ARROW1", "focus": "ARROW1 file magic, IPC continuation markers (0xFFFFFFFF), Schema & RecordBatch buffer alignment map" },
+  { "wave": 3, "slug": "pcap", "name": "PCAP Capture", "extensions": ["pcap"], "magic": "D4 C3 B2 A1 / A1 B2 C3 D4", "focus": "Global header endianness, packet timestamps/lengths, Ethernet/IPv4/TCP/UDP header dissector & packet timeline" },
+  { "wave": 3, "slug": "dns", "name": "DNS Wire Packet", "extensions": ["dns"], "magic": "12-byte RFC 1035 header", "focus": "Transaction ID, flags bitfield (QR/Opcode/AA/TC/RD/RCODE), QNAME label compression pointers (0xC0) & RR answers" },
+  { "wave": 3, "slug": "bson", "name": "MongoDB BSON", "extensions": ["bson"], "magic": "int32 length + 0x00 terminator", "focus": "Nested BSON document tree, element type tags (double, string, ObjectId, array, subdoc) & size validation" },
+  { "wave": 3, "slug": "msgpack", "name": "MessagePack", "extensions": ["msgpack", "mp"], "magic": "fixmap/fixarray/type tags", "focus": "Recursive MessagePack type-tag decoder (fixint, fixstr, bin, array, map, ext) with interactive tree lens" },
+  { "wave": 3, "slug": "cbor", "name": "CBOR (RFC 8949)", "extensions": ["cbor"], "magic": "major type 0..7", "focus": "Major type + additional info decoder, semantic tags (date, bignum, COSE) & interactive value tree" },
+  { "wave": 3, "slug": "protobuf", "name": "Protobuf Wire", "extensions": ["pb", "binpb"], "magic": "varint field tags", "focus": "Schema-less Protobuf wire decoder (field_number, wire_type 0/1/2/5, varint/zigzag/length-delimited heuristics)" },
+
+  { "wave": 4, "slug": "glb", "name": "glTF 2.0 Binary", "extensions": ["glb"], "magic": "glTF (67 6C 54 46)", "focus": "12-byte header, JSON scene chunk & BIN geometry/texture buffer chunk with mesh/buffer bloat breakdown" },
+  { "wave": 4, "slug": "ico", "name": "Windows ICO", "extensions": ["ico", "cur"], "magic": "00 00 01 00", "focus": "ICONDIR header, ICONDIRENTRY directory table & embedded BMP/PNG resolution preview cards" },
+  { "wave": 4, "slug": "bmp", "name": "BMP Bitmap", "extensions": ["bmp"], "magic": "42 4D (BM)", "focus": "BITMAPFILEHEADER, BITMAPINFOHEADER (DIB), pixel array offset & live mini pixel grid preview" },
+  { "wave": 4, "slug": "tiff", "name": "TIFF Image", "extensions": ["tif", "tiff"], "magic": "49 49 2A 00 / 4D 4D 00 2A", "focus": "Endianness (II/MM), IFD chain pointer graph, tag directory & EXIF/strip offset map" },
+  { "wave": 4, "slug": "der", "name": "ASN.1 DER / X.509", "extensions": ["der", "cer", "crt"], "magic": "30 82 (SEQUENCE)", "focus": "ASN.1 TLV (Tag/Length/Value) tree, OID decoder (RSA, ECDSA, SHA256, CN) & certificate structure lens" },
+  { "wave": 4, "slug": "gitpack", "name": "Git Packfile", "extensions": ["pack"], "magic": "PACK (50 41 43 4B)", "focus": "PACK header v2, object count, variable-length type/size headers (commit/tree/blob/OFS_DELTA) & 20B SHA-1 trailer" },
+  { "wave": 4, "slug": "pyc", "name": "Python Bytecode", "extensions": ["pyc"], "magic": "PEP 552 16-byte header", "focus": "Python version magic number, bitfield flags, mtime/size or source hash & marshal code object inspector" },
+  { "wave": 4, "slug": "class", "name": "JVM Class File", "extensions": ["class"], "magic": "CA FE BA BE", "focus": "CAFEBABE magic, minor/major JDK version, Constant Pool table, access flags & fields/methods/attributes map" }
+]

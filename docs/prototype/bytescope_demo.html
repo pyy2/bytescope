@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ByteScope — Interactive Binary X-Ray Demo</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    [role="tab"] {
+      position: relative;
+      color: var(--muted-foreground);
+    }
+    [role="tab"][aria-selected="true"] {
+      color: var(--foreground);
+    }
+    [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 2px solid var(--primary);
+    }
+    [role="tab"]:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .byte-btn {
+      transition: transform 80ms ease, outline-color 80ms ease;
+    }
+    .byte-btn.is-active-byte {
+      outline: 2px solid var(--foreground);
+      outline-offset: -1px;
+      z-index: 2;
+    }
+    .lens-node {
+      cursor: pointer;
+      transition: opacity 120ms ease, stroke-width 120ms ease;
+    }
+    .lens-node:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .byte-btn, .lens-node { transition: none; }
+    }
+  </style>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-1.5 space-y-2 min-w-0">
+    <!-- Top compact control bar -->
+    <header class="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)] min-w-0">
+      <div id="file-tablist" role="tablist" aria-label="Sample binary files" class="flex items-center overflow-x-auto whitespace-nowrap gap-1 min-w-0">
+        <button type="button" id="tab-sqlite" role="tab" aria-selected="true" tabindex="0" data-file="sqlite" class="px-2.5 py-1.5 text-xs font-mono rounded-t cursor-pointer shrink-0">users.sqlite</button>
+        <button type="button" id="tab-ttf" role="tab" aria-selected="false" tabindex="-1" data-file="ttf" class="px-2.5 py-1.5 text-xs font-mono rounded-t cursor-pointer shrink-0">glyph-A.ttf</button>
+        <button type="button" id="tab-wasm" role="tab" aria-selected="false" tabindex="-1" data-file="wasm" class="px-2.5 py-1.5 text-xs font-mono rounded-t cursor-pointer shrink-0">mad.wasm</button>
+      </div>
+      <button type="button" id="trace-btn" class="shrink-0 min-h-[26px] px-2.5 py-1 text-xs font-medium rounded border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:border-[var(--primary)] cursor-pointer">
+        ▶ Trace Query
+      </button>
+    </header>
+
+    <!-- Main synchronized X-Ray split -->
+    <main>
+      <div id="xray-panel" role="tabpanel" aria-labelledby="tab-sqlite" class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 min-w-0">
+        <!-- Left: Bespoke Visual Lens -->
+        <section class="sm:col-span-6 min-w-0 rounded-md border border-[var(--card-border)] bg-[var(--card)] p-2 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2 mb-1">
+            <span id="lens-title" class="text-xs font-medium text-[var(--foreground)] truncate">SQLite Leaf B-Tree Page (64 B)</span>
+            <span id="lens-status" class="text-xs font-mono text-[var(--muted-foreground)] shrink-0">Hover or click</span>
+          </div>
+          <div id="lens-container" class="w-full min-w-0"></div>
+        </section>
+
+        <!-- Right: Synchronized 8x8 Hex + ASCII Map -->
+        <section class="sm:col-span-6 min-w-0 rounded-md border border-[var(--card-border)] bg-[var(--card)] p-2">
+          <div class="flex items-center justify-between gap-2 mb-1">
+            <span class="text-xs font-medium text-[var(--foreground)]">Synchronized Byte Map</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">0x00 – 0x3F</span>
+          </div>
+          <div id="hex-grid" class="font-mono text-xs select-none" aria-label="64-byte hexadecimal and ASCII map"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Bottom 1-line decoded inspector strip -->
+    <footer class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1.5 border-t border-[var(--card-border)] text-xs min-w-0" aria-live="polite">
+      <div class="flex items-center gap-2 min-w-0">
+        <span id="insp-dot" class="inline-block w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--chart-1);"></span>
+        <span id="insp-region" class="font-medium text-[var(--foreground)] shrink-0">Magic Header</span>
+        <span id="insp-offset" class="font-mono text-[var(--muted-foreground)] shrink-0">0x00–0x0F (16 B)</span>
+      </div>
+      <div id="insp-detail" class="font-mono text-[var(--muted-foreground)] truncate min-w-0">"SQLite format 3\0"</div>
+    </footer>
+  </div>
+
+  <script>
+    const SAMPLES = {
+      sqlite: {
+        tabId: 'tab-sqlite',
+        lensTitle: 'SQLite Leaf B-Tree Page (64 B)',
+        traceLabel: '▶ Trace Query',
+        bytes: [
+          0x53,0x51,0x4C,0x69,0x74,0x65,0x20,0x66,0x6F,0x72,0x6D,0x61,0x74,0x20,0x33,0x00,
+          0x00,0x40,0x01,0x01,
+          0x0D,0x00,0x00,0x00,0x02,0x00,0x2C,0x00,
+          0x00,0x36,0x00,0x2C,
+          0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+          0x08,0x02,0x03,0x01,0x17,0x62,0x6F,0x62,0x40,0x78,
+          0x08,0x01,0x03,0x01,0x17,0x61,0x6E,0x6E,0x40,0x78
+        ],
+        regions: [
+          { id: 'magic', start: 0, end: 15, color: '--chart-1', name: 'Magic Header', detail: '"SQLite format 3\\0" — identifies SQLite v3 database' },
+          { id: 'dbcfg', start: 16, end: 19, color: '--chart-2', name: 'DB Config', detail: 'pageSize = 64 B (0x0040), write/read format v1/v1' },
+          { id: 'btree', start: 20, end: 27, color: '--chart-3', name: 'B-Tree Header', detail: 'flag 0x0D (Leaf Table), 2 cells, content starts @ 0x2C' },
+          { id: 'ptrs',  start: 28, end: 31, color: '--chart-4', name: 'Cell Pointers', detail: 'ptr[0] -> 0x36, ptr[1] -> 0x2C (array grows ↓)' },
+          { id: 'free',  start: 32, end: 43, color: '--chart-5', name: 'Free Space', detail: '12 B unallocated gap between pointers ↓ and cells ↑' },
+          { id: 'row2',  start: 44, end: 53, color: '--chart-6', name: 'Row Cell #2', detail: 'offset 0x2C: len=8, rowid=2, email="bob@x"' },
+          { id: 'row1',  start: 54, end: 63, color: '--chart-1', name: 'Row Cell #1', detail: 'offset 0x36: len=8, rowid=1, email="ann@x"' }
+        ],
+        traceSteps: [
+          { region: 'btree', bytes: [20,24,25], status: '1/3 Leaf page (2 cells)', detail: 'Read B-Tree flag 0x0D (Leaf) -> 2 cells on page' },
+          { region: 'ptrs',  bytes: [30,31],    status: '2/3 Ptr[1] -> 0x2C',    detail: 'Binary search cell pointer[1] = 0x002C' },
+          { region: 'row2',  bytes: [45,49,50,51,52,53], status: '3/3 Found "bob@x"', detail: 'Decode Leaf Cell @ 0x2C -> rowid=2, email="bob@x"' }
+        ]
+      },
+      ttf: {
+        tabId: 'tab-ttf',
+        lensTitle: 'TrueType "A" Contour Geometry',
+        traceLabel: '▶ Trace Contours',
+        bytes: [
+          0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x10,0x00,0x00,0x00,0x00,
+          0x00,0x02,0x00,0x0A,0x00,0x00,0x00,0x5A,0x00,0x64,
+          0x00,0x02,0x00,0x05,
+          0x00,0x00,0x01,0x01,0x01,0x01,0x01,0x01,
+          0x00,0x0A,0x00,0x28,0x00,0x28,0xFF,0xC4,0x00,0x28,0xFF,0xEC,
+          0x00,0x00,0x00,0x64,0xFF,0x9C,0x00,0x23,0x00,0x00,0x00,0x28,
+          0x00,0x00,0x43,0x53,0x4D,0x30
+        ],
+        regions: [
+          { id: 'sfnt',    start: 0,  end: 11, color: '--chart-1', name: 'sfnt Header', detail: 'TrueType v1.0 (0x00010000), 1 table' },
+          { id: 'bbox',    start: 12, end: 21, color: '--chart-2', name: 'Glyph BBox', detail: '2 contours, xMin=10, yMin=0, xMax=90, yMax=100' },
+          { id: 'endpts',  start: 22, end: 25, color: '--chart-3', name: 'endPtsOfContours', detail: 'Outer contour [0..2], inner cutout [3..5]' },
+          { id: 'flags',   start: 26, end: 33, color: '--chart-4', name: 'Point Flags', detail: 'insnLen=0 + 6 on-curve flags (0x01)' },
+          { id: 'xcoords', start: 34, end: 45, color: '--chart-5', name: 'X Deltas (int16)', detail: '+10, +40, +40 (outer) | -60, +40, -20 (inner)' },
+          { id: 'ycoords', start: 46, end: 57, color: '--chart-6', name: 'Y Deltas (int16)', detail: '0, +100, -100 (outer) | +35, 0, +40 (inner)' },
+          { id: 'pad',     start: 58, end: 63, color: '--chart-2', name: 'Align & Checksum', detail: '4-byte alignment pad + checksum tag "CSM0"' }
+        ],
+        points: [
+          { idx: 0, x: 10, y: 0,   dx: '+10',  dy: '0',    xBytes: [34,35], yBytes: [46,47], contour: 'Outer CW' },
+          { idx: 1, x: 50, y: 100, dx: '+40',  dy: '+100', xBytes: [36,37], yBytes: [48,49], contour: 'Outer CW' },
+          { idx: 2, x: 90, y: 0,   dx: '+40',  dy: '-100', xBytes: [38,39], yBytes: [50,51], contour: 'Outer CW' },
+          { idx: 3, x: 30, y: 35,  dx: '-60',  dy: '+35',  xBytes: [40,41], yBytes: [52,53], contour: 'Inner CCW' },
+          { idx: 4, x: 70, y: 35,  dx: '+40',  dy: '0',    xBytes: [42,43], yBytes: [54,55], contour: 'Inner CCW' },
+          { idx: 5, x: 50, y: 75,  dx: '-20',  dy: '+40',  xBytes: [44,45], yBytes: [56,57], contour: 'Inner CCW' }
+        ],
+        traceSteps: [
+          { region: 'xcoords', bytes: [34,35,46,47], pt: 0, status: 'Pt 0 (10, 0)',   detail: 'Outer CW Pt 0: dx=+10, dy=0 -> (10, 0)' },
+          { region: 'xcoords', bytes: [36,37,48,49], pt: 1, status: 'Pt 1 (50, 100)', detail: 'Outer CW Pt 1: dx=+40, dy=+100 -> (50, 100) apex' },
+          { region: 'xcoords', bytes: [38,39,50,51], pt: 2, status: 'Pt 2 (90, 0)',   detail: 'Outer CW Pt 2: dx=+40, dy=-100 -> (90, 0)' },
+          { region: 'ycoords', bytes: [40,41,52,53], pt: 3, status: 'Pt 3 (30, 35)',  detail: 'Inner CCW Pt 3: dx=-60, dy=+35 -> (30, 35) cutout' },
+          { region: 'ycoords', bytes: [42,43,54,55], pt: 4, status: 'Pt 4 (70, 35)',  detail: 'Inner CCW Pt 4: dx=+40, dy=0 -> (70, 35)' },
+          { region: 'ycoords', bytes: [44,45,56,57], pt: 5, status: 'Pt 5 (50, 75)',  detail: 'Inner CCW Pt 5: dx=-20, dy=+40 -> (50, 75)' }
+        ]
+      },
+      wasm: {
+        tabId: 'tab-wasm',
+        lensTitle: 'WASM Stack: mad(10, 6) = a + b*2',
+        traceLabel: '▶ Step Stack',
+        bytes: [
+          0x00,0x61,0x73,0x6D,0x01,0x00,0x00,0x00,
+          0x01,0x07,0x01,0x60,0x02,0x7F,0x7F,0x01,0x7F,
+          0x03,0x02,0x01,0x00,
+          0x07,0x07,0x01,0x03,0x6D,0x61,0x64,0x00,0x00,
+          0x0A,0x0C,0x01,0x0A,0x00,0x20,0x00,0x20,0x01,0x41,0x02,0x6C,0x6A,0x0B,
+          0x00,0x12,0x04,0x6E,0x61,0x6D,0x65,0x01,0x06,0x01,0x00,0x03,0x6D,0x61,0x64,0x02,0x03,0x01,0x00,0x00
+        ],
+        regions: [
+          { id: 'magic',     start: 0,  end: 7,  color: '--chart-1', name: 'WASM Header', detail: '"\\0asm" magic + binary version 1' },
+          { id: 'typesec',   start: 8,  end: 16, color: '--chart-2', name: 'Type Section', detail: 'id=1: func signature (i32, i32) -> i32' },
+          { id: 'funcsec',   start: 17, end: 20, color: '--chart-3', name: 'Func Section', detail: 'id=3: declares func[0] using type[0]' },
+          { id: 'exportsec', start: 21, end: 29, color: '--chart-4', name: 'Export Section', detail: 'id=7: exports "mad" -> func[0]' },
+          { id: 'codesec',   start: 30, end: 43, color: '--chart-5', name: 'Code Section', detail: 'id=10: local.get 0, local.get 1, i32.const 2, mul, add, end' },
+          { id: 'namesec',   start: 44, end: 63, color: '--chart-6', name: 'Custom .name', detail: 'id=0: debug symbol table mapping func[0] -> "mad"' }
+        ],
+        ops: [
+          { op: 'local.get 0', bytes: [35,36], stack: ['10'],            detail: '0x20 0x00: push param a (10) onto stack' },
+          { op: 'local.get 1', bytes: [37,38], stack: ['10','6'],        detail: '0x20 0x01: push param b (6) onto stack' },
+          { op: 'i32.const 2', bytes: [39,40], stack: ['10','6','2'],    detail: '0x41 0x02: push literal i32 constant 2' },
+          { op: 'i32.mul',     bytes: [41],    stack: ['10','12'],       detail: '0x6C: pop 6 & 2 -> push 12' },
+          { op: 'i32.add',     bytes: [42],    stack: ['22'],            detail: '0x6A: pop 10 & 12 -> push 22' },
+          { op: 'end',         bytes: [43],    stack: ['ret 22'],        detail: '0x0B: return top of stack (22)' }
+        ],
+        traceSteps: [
+          { region: 'codesec', bytes: [35,36], opIdx: 0, status: 'Stack: [10]',       detail: '0x20 0x00: local.get 0 -> push 10' },
+          { region: 'codesec', bytes: [37,38], opIdx: 1, status: 'Stack: [10, 6]',    detail: '0x20 0x01: local.get 1 -> push 6' },
+          { region: 'codesec', bytes: [39,40], opIdx: 2, status: 'Stack: [10, 6, 2]', detail: '0x41 0x02: i32.const 2 -> push 2' },
+          { region: 'codesec', bytes: [41],    opIdx: 3, status: 'Stack: [10, 12]',   detail: '0x6C: i32.mul -> 6 * 2 = 12' },
+          { region: 'codesec', bytes: [42],    opIdx: 4, status: 'Stack: [22]',       detail: '0x6A: i32.add -> 10 + 12 = 22' },
+          { region: 'codesec', bytes: [43],    opIdx: 5, status: 'Return: 22',        detail: '0x0B: end -> mad(10, 6) returns 22' }
+        ]
+      }
+    };
+
+    let currentFile = 'sqlite';
+    let activeRegionId = 'magic';
+    let activeBytes = [];
+    let activePt = null;
+    let activeOpIdx = 4;
+    let traceTimer = null;
+    let traceStepIdx = 0;
+
+    const tabs = Array.from(document.querySelectorAll('#file-tablist [role="tab"]'));
+    const panel = document.getElementById('xray-panel');
+    const traceBtn = document.getElementById('trace-btn');
+    const lensTitle = document.getElementById('lens-title');
+    const lensStatus = document.getElementById('lens-status');
+    const lensContainer = document.getElementById('lens-container');
+    const hexGrid = document.getElementById('hex-grid');
+    const inspDot = document.getElementById('insp-dot');
+    const inspRegion = document.getElementById('insp-region');
+    const inspOffset = document.getElementById('insp-offset');
+    const inspDetail = document.getElementById('insp-detail');
+
+    function hex2(n) { return n.toString(16).toUpperCase().padStart(2, '0'); }
+    function asciiChar(n) { return (n >= 32 && n <= 126) ? String.fromCharCode(n) : '·'; }
+    function regionForByte(sample, idx) {
+      return sample.regions.find(r => idx >= r.start && idx <= r.end) || sample.regions[0];
+    }
+
+    function stopTrace() {
+      if (traceTimer) {
+        clearInterval(traceTimer);
+        traceTimer = null;
+      }
+      traceBtn.textContent = SAMPLES[currentFile].traceLabel;
+    }
+
+    function selectRegion(regionId, opts = {}) {
+      const sample = SAMPLES[currentFile];
+      const reg = sample.regions.find(r => r.id === regionId) || sample.regions[0];
+      activeRegionId = reg.id;
+      activeBytes = opts.bytes || [];
+      activePt = (opts.pt !== undefined) ? opts.pt : null;
+      if (opts.opIdx !== undefined) activeOpIdx = opts.opIdx;
+
+      // Update inspector strip
+      const byteLen = reg.end - reg.start + 1;
+      inspDot.style.background = `var(${reg.color})`;
+      inspRegion.textContent = reg.name;
+      inspOffset.textContent = `0x${hex2(reg.start)}–0x${hex2(reg.end)} (${byteLen} B)`;
+      inspDetail.textContent = opts.detail || reg.detail;
+      lensStatus.textContent = opts.status || `0x${hex2(reg.start)}..0x${hex2(reg.end)}`;
+
+      // Sync hex grid highlighting
+      hexGrid.querySelectorAll('.byte-btn').forEach(btn => {
+        const idx = Number(btn.dataset.idx);
+        const rId = btn.dataset.region;
+        const isReg = rId === activeRegionId;
+        const isExact = activeBytes.includes(idx);
+        btn.style.opacity = isReg ? '1' : '0.45';
+        btn.classList.toggle('is-active-byte', isExact);
+      });
+
+      // Sync visual lens highlighting
+      renderLens();
+    }
+
+    function renderHexGrid() {
+      const sample = SAMPLES[currentFile];
+      let html = '';
+      for (let row = 0; row < 8; row++) {
+        const base = row * 8;
+        let bytesHtml = '';
+        let asciiHtml = '';
+        for (let col = 0; col < 8; col++) {
+          const idx = base + col;
+          const b = sample.bytes[idx];
+          const reg = regionForByte(sample, idx);
+          bytesHtml += `<button type="button" data-idx="${idx}" data-region="${reg.id}" class="byte-btn min-h-[22px] sm:min-h-[24px] px-1 rounded text-center cursor-pointer text-[var(--foreground)]" style="background: color-mix(in srgb, var(${reg.color}) 22%, transparent);" aria-label="Offset 0x${hex2(idx)} value 0x${hex2(b)} ${reg.name}">${hex2(b)}</button>`;
+          asciiHtml += `<span class="inline-block w-[7px] text-center" style="color: var(${reg.color});">${asciiChar(b)}</span>`;
+        }
+        html += `<div class="grid grid-cols-[24px_1fr_62px] items-center gap-1.5 min-h-[24px]"><span class="text-[var(--muted-foreground)]">${hex2(base)}</span><div class="grid grid-cols-8 gap-0.5">${bytesHtml}</div><div class="text-right tracking-tight text-[var(--muted-foreground)]" aria-hidden="true">${asciiHtml}</div></div>`;
+      }
+      hexGrid.innerHTML = html;
+
+      hexGrid.querySelectorAll('.byte-btn').forEach(btn => {
+        const onSelect = () => {
+          stopTrace();
+          const idx = Number(btn.dataset.idx);
+          const regId = btn.dataset.region;
+          const extra = { bytes: [idx] };
+          if (currentFile === 'wasm' && regId === 'codesec') {
+            const oi = SAMPLES.wasm.ops.findIndex(o => o.bytes.includes(idx));
+            if (oi >= 0) {
+              extra.opIdx = oi;
+              extra.bytes = SAMPLES.wasm.ops[oi].bytes;
+              extra.detail = SAMPLES.wasm.ops[oi].detail;
+            }
+          } else if (currentFile === 'ttf' && (regId === 'xcoords' || regId === 'ycoords')) {
+            const pt = SAMPLES.ttf.points.find(p => p.xBytes.includes(idx) || p.yBytes.includes(idx));
+            if (pt) {
+              extra.pt = pt.idx;
+              extra.bytes = [...pt.xBytes, ...pt.yBytes];
+              extra.detail = `${pt.contour} Pt ${pt.idx}: (${pt.x}, ${pt.y}) via dx=${pt.dx}, dy=${pt.dy}`;
+            }
+          }
+          selectRegion(regId, extra);
+        };
+        btn.addEventListener('mouseenter', onSelect);
+        btn.addEventListener('click', onSelect);
+      });
+    }
+
+    function renderLens() {
+      if (currentFile === 'sqlite') {
+        const isA = (id) => activeRegionId === id;
+        const op = (id) => isA(id) ? '1' : '0.45';
+        const sw = (id) => isA(id) ? '2' : '1';
+        lensContainer.innerHTML = `
+          <svg role="img" aria-label="SQLite 64-byte leaf B-tree page anatomy diagram" viewBox="0 0 320 184" class="w-full h-[144px] sm:h-[200px] block">
+            <g class="lens-node" data-region="magic" opacity="${op('magic')}">
+              <rect x="8" y="6" width="142" height="28" rx="4" fill="color-mix(in srgb, var(--chart-1) 20%, transparent)" stroke="var(--chart-1)" stroke-width="${sw('magic')}"/>
+              <text x="16" y="24" font-size="12" fill="var(--foreground)" font-family="monospace">0x00 Magic "SQLite3"</text>
+            </g>
+            <g class="lens-node" data-region="dbcfg" opacity="${op('dbcfg')}">
+              <rect x="156" y="6" width="156" height="28" rx="4" fill="color-mix(in srgb, var(--chart-2) 20%, transparent)" stroke="var(--chart-2)" stroke-width="${sw('dbcfg')}"/>
+              <text x="164" y="24" font-size="12" fill="var(--foreground)" font-family="monospace">0x10 PageSize=64B</text>
+            </g>
+            <g class="lens-node" data-region="btree" opacity="${op('btree')}">
+              <rect x="8" y="40" width="176" height="28" rx="4" fill="color-mix(in srgb, var(--chart-3) 20%, transparent)" stroke="var(--chart-3)" stroke-width="${sw('btree')}"/>
+              <text x="16" y="58" font-size="12" fill="var(--foreground)" font-family="monospace">0x14 Leaf (0x0D) · 2 cells</text>
+            </g>
+            <g class="lens-node" data-region="ptrs" opacity="${op('ptrs')}">
+              <rect x="190" y="40" width="122" height="28" rx="4" fill="color-mix(in srgb, var(--chart-4) 22%, transparent)" stroke="var(--chart-4)" stroke-width="${sw('ptrs')}"/>
+              <text x="198" y="58" font-size="12" fill="var(--foreground)" font-family="monospace">Ptrs: 0x36, 0x2C</text>
+            </g>
+            <g class="lens-node" data-region="free" opacity="${op('free')}">
+              <rect x="8" y="76" width="186" height="26" rx="4" stroke-dasharray="4 3" fill="color-mix(in srgb, var(--chart-5) 12%, transparent)" stroke="var(--chart-5)" stroke-width="${sw('free')}"/>
+              <text x="16" y="93" font-size="12" fill="var(--muted-foreground)" font-family="monospace">0x20 Free Space (12 B)</text>
+            </g>
+            <!-- Pointer arrows from Cell Pointer Array to Row Cells -->
+            <path d="M 276 68 C 276 96, 232 96, 232 114" fill="none" stroke="var(--chart-6)" stroke-width="${isA('ptrs') || isA('row2') ? '2.2' : '1.2'}" marker-end="none" opacity="${isA('ptrs') || isA('row2') ? '1' : '0.45'}"/>
+            <path d="M 222 68 C 222 104, 294 114, 294 148" fill="none" stroke="var(--chart-1)" stroke-width="${isA('ptrs') || isA('row1') ? '2.2' : '1.2'}" opacity="${isA('ptrs') || isA('row1') ? '1' : '0.45'}"/>
+            <g class="lens-node" data-region="row2" opacity="${op('row2')}">
+              <rect x="8" y="114" width="256" height="28" rx="4" fill="color-mix(in srgb, var(--chart-6) 22%, transparent)" stroke="var(--chart-6)" stroke-width="${sw('row2')}"/>
+              <text x="16" y="132" font-size="12" fill="var(--foreground)" font-family="monospace">0x2C Cell #2 · id=2 "bob@x"</text>
+            </g>
+            <g class="lens-node" data-region="row1" opacity="${op('row1')}">
+              <rect x="8" y="148" width="296" height="28" rx="4" fill="color-mix(in srgb, var(--chart-1) 22%, transparent)" stroke="var(--chart-1)" stroke-width="${sw('row1')}"/>
+              <text x="16" y="166" font-size="12" fill="var(--foreground)" font-family="monospace">0x36 Cell #1 · id=1 "ann@x"</text>
+            </g>
+          </svg>`;
+      } else if (currentFile === 'ttf') {
+        const sx = (x) => 36 + x * 1.45;
+        const sy = (y) => 162 - y * 1.38;
+        const pts = SAMPLES.ttf.points;
+        const isA = (id) => activeRegionId === id;
+        const ptsSvg = pts.map(p => {
+          const cx = sx(p.x), cy = sy(p.y);
+          const hot = activePt === p.idx || isA('xcoords') || isA('ycoords') || isA('flags');
+          const col = p.idx < 3 ? 'var(--chart-5)' : 'var(--chart-6)';
+          return `<circle class="lens-node" data-pt="${p.idx}" cx="${cx}" cy="${cy}" r="${activePt === p.idx ? 6 : 4.5}" fill="${col}" stroke="var(--foreground)" stroke-width="${activePt === p.idx ? 2 : 1}" opacity="${hot ? 1 : 0.55}"/>`;
+        }).join('');
+        lensContainer.innerHTML = `
+          <svg role="img" aria-label="TrueType glyph A bounding box and contour vertices" viewBox="0 0 320 184" class="w-full h-[144px] sm:h-[200px] block">
+            <!-- BBox dashed frame -->
+            <g class="lens-node" data-region="bbox" opacity="${isA('bbox') ? 1 : 0.55}">
+              <rect x="${sx(10)}" y="${sy(100)}" width="${sx(90)-sx(10)}" height="${sy(0)-sy(100)}" fill="none" stroke="var(--chart-2)" stroke-width="${isA('bbox') ? 2 : 1.2}" stroke-dasharray="4 3"/>
+              <text x="${sx(10)}" y="16" font-size="12" fill="var(--chart-2)" font-family="monospace">bbox(10,0..90,100)</text>
+            </g>
+            <!-- Outer CW & Inner CCW contours -->
+            <g class="lens-node" data-region="endpts" opacity="${isA('endpts') || isA('xcoords') || isA('ycoords') ? 1 : 0.65}">
+              <polygon points="${sx(10)},${sy(0)} ${sx(50)},${sy(100)} ${sx(90)},${sy(0)}" fill="color-mix(in srgb, var(--chart-3) 18%, transparent)" stroke="var(--chart-3)" stroke-width="2"/>
+              <polygon points="${sx(30)},${sy(35)} ${sx(70)},${sy(35)} ${sx(50)},${sy(75)}" fill="var(--card)" stroke="var(--chart-6)" stroke-width="2"/>
+            </g>
+            ${ptsSvg}
+            <!-- Right-side compact legend nodes -->
+            <g class="lens-node" data-region="sfnt" opacity="${isA('sfnt') ? 1 : 0.5}">
+              <rect x="190" y="24" width="122" height="24" rx="4" fill="color-mix(in srgb, var(--chart-1) 20%, transparent)" stroke="var(--chart-1)"/>
+              <text x="198" y="40" font-size="12" fill="var(--foreground)" font-family="monospace">sfnt v1.0</text>
+            </g>
+            <g class="lens-node" data-region="flags" opacity="${isA('flags') ? 1 : 0.5}">
+              <rect x="190" y="54" width="122" height="24" rx="4" fill="color-mix(in srgb, var(--chart-4) 20%, transparent)" stroke="var(--chart-4)"/>
+              <text x="198" y="70" font-size="12" fill="var(--foreground)" font-family="monospace">6 On-Curve</text>
+            </g>
+            <g class="lens-node" data-region="xcoords" opacity="${isA('xcoords') ? 1 : 0.5}">
+              <rect x="190" y="84" width="122" height="24" rx="4" fill="color-mix(in srgb, var(--chart-5) 20%, transparent)" stroke="var(--chart-5)"/>
+              <text x="198" y="100" font-size="12" fill="var(--foreground)" font-family="monospace">X Deltas (12B)</text>
+            </g>
+            <g class="lens-node" data-region="ycoords" opacity="${isA('ycoords') ? 1 : 0.5}">
+              <rect x="190" y="114" width="122" height="24" rx="4" fill="color-mix(in srgb, var(--chart-6) 20%, transparent)" stroke="var(--chart-6)"/>
+              <text x="198" y="130" font-size="12" fill="var(--foreground)" font-family="monospace">Y Deltas (12B)</text>
+            </g>
+            <g class="lens-node" data-region="pad" opacity="${isA('pad') ? 1 : 0.5}">
+              <rect x="190" y="144" width="122" height="24" rx="4" fill="color-mix(in srgb, var(--chart-2) 18%, transparent)" stroke="var(--chart-2)"/>
+              <text x="198" y="160" font-size="12" fill="var(--foreground)" font-family="monospace">Pad + CSM0</text>
+            </g>
+          </svg>`;
+      } else {
+        const ops = SAMPLES.wasm.ops;
+        const curOp = ops[activeOpIdx] || ops[0];
+        const isA = (id) => activeRegionId === id;
+        const opRows = ops.map((o, i) => {
+          const y = 34 + i * 24;
+          const hot = isA('codesec') && i === activeOpIdx;
+          return `
+            <g class="lens-node" data-op="${i}" opacity="${hot ? 1 : 0.6}">
+              <rect x="8" y="${y}" width="154" height="20" rx="3" fill="color-mix(in srgb, var(--chart-5) ${hot ? '30%' : '14%'}, transparent)" stroke="var(--chart-5)" stroke-width="${hot ? 1.8 : 1}"/>
+              <text x="14" y="${y + 14}" font-size="12" fill="var(--foreground)" font-family="monospace">${o.op}</text>
+            </g>`;
+        }).join('');
+        const stackBoxes = curOp.stack.slice().reverse().map((val, i) => {
+          const y = 136 - i * 32;
+          return `
+            <rect x="184" y="${y}" width="124" height="26" rx="4" fill="color-mix(in srgb, var(--chart-4) 24%, transparent)" stroke="var(--chart-4)" stroke-width="1.5"/>
+            <text x="246" y="${y + 17}" text-anchor="middle" font-size="12" fill="var(--foreground)" font-family="monospace">${val}</text>`;
+        }).join('');
+        lensContainer.innerHTML = `
+          <svg role="img" aria-label="WebAssembly section bar and operand stack simulator" viewBox="0 0 320 184" class="w-full h-[144px] sm:h-[200px] block">
+            <!-- Top section pills -->
+            <g class="lens-node" data-region="magic" opacity="${isA('magic') ? 1 : 0.5}">
+              <rect x="8" y="4" width="52" height="22" rx="3" fill="color-mix(in srgb, var(--chart-1) 22%, transparent)" stroke="var(--chart-1)"/>
+              <text x="14" y="19" font-size="12" fill="var(--foreground)" font-family="monospace">\\0asm</text>
+            </g>
+            <g class="lens-node" data-region="typesec" opacity="${isA('typesec') ? 1 : 0.5}">
+              <rect x="64" y="4" width="52" height="22" rx="3" fill="color-mix(in srgb, var(--chart-2) 22%, transparent)" stroke="var(--chart-2)"/>
+              <text x="72" y="19" font-size="12" fill="var(--foreground)" font-family="monospace">Type</text>
+            </g>
+            <g class="lens-node" data-region="exportsec" opacity="${isA('exportsec') ? 1 : 0.5}">
+              <rect x="120" y="4" width="64" height="22" rx="3" fill="color-mix(in srgb, var(--chart-4) 22%, transparent)" stroke="var(--chart-4)"/>
+              <text x="126" y="19" font-size="12" fill="var(--foreground)" font-family="monospace">"mad"</text>
+            </g>
+            <g class="lens-node" data-region="namesec" opacity="${isA('namesec') ? 1 : 0.5}">
+              <rect x="188" y="4" width="124" height="22" rx="3" fill="color-mix(in srgb, var(--chart-6) 22%, transparent)" stroke="var(--chart-6)"/>
+              <text x="196" y="19" font-size="12" fill="var(--foreground)" font-family="monospace">.name debug</text>
+            </g>
+            ${opRows}
+            <!-- Operand Stack frame -->
+            <rect x="176" y="34" width="136" height="140" rx="5" fill="none" stroke="var(--card-border)" stroke-dasharray="3 3"/>
+            <text x="244" y="50" text-anchor="middle" font-size="12" fill="var(--muted-foreground)" font-family="monospace">Operand Stack</text>
+            ${stackBoxes}
+          </svg>`;
+      }
+
+      // Bind lens interactivity
+      lensContainer.querySelectorAll('.lens-node').forEach(node => {
+        const activate = () => {
+          stopTrace();
+          if (node.dataset.pt !== undefined) {
+            const pt = SAMPLES.ttf.points[Number(node.dataset.pt)];
+            selectRegion('xcoords', {
+              pt: pt.idx,
+              bytes: [...pt.xBytes, ...pt.yBytes],
+              status: `Pt ${pt.idx} (${pt.x}, ${pt.y})`,
+              detail: `${pt.contour} Pt ${pt.idx}: dx=${pt.dx}, dy=${pt.dy}`
+            });
+          } else if (node.dataset.op !== undefined) {
+            const idx = Number(node.dataset.op);
+            const op = SAMPLES.wasm.ops[idx];
+            selectRegion('codesec', {
+              opIdx: idx,
+              bytes: op.bytes,
+              status: `Stack: [${op.stack.join(', ')}]`,
+              detail: op.detail
+            });
+          } else if (node.dataset.region) {
+            selectRegion(node.dataset.region);
+          }
+        };
+        node.addEventListener('mouseenter', activate);
+        node.addEventListener('click', activate);
+      });
+    }
+
+    function switchFile(fileKey) {
+      stopTrace();
+      currentFile = fileKey;
+      const sample = SAMPLES[fileKey];
+      tabs.forEach(t => {
+        const sel = t.dataset.file === fileKey;
+        t.setAttribute('aria-selected', String(sel));
+        t.tabIndex = sel ? 0 : -1;
+      });
+      panel.setAttribute('aria-labelledby', sample.tabId);
+      lensTitle.textContent = sample.lensTitle;
+      traceBtn.textContent = sample.traceLabel;
+      renderHexGrid();
+      const firstReg = fileKey === 'wasm' ? 'codesec' : sample.regions[0].id;
+      selectRegion(firstReg, fileKey === 'wasm' ? { opIdx: 4, bytes: [42] } : {});
+    }
+
+    // Accessible tablist keyboard navigation (selection follows focus)
+    document.getElementById('file-tablist').addEventListener('keydown', (e) => {
+      const idx = tabs.findIndex(t => t.dataset.file === currentFile);
+      let next = idx;
+      if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = tabs.length - 1;
+      else return;
+      e.preventDefault();
+      tabs[next].focus();
+      switchFile(tabs[next].dataset.file);
+    });
+
+    tabs.forEach(t => t.addEventListener('click', () => switchFile(t.dataset.file)));
+
+    // Step-by-step execution trace animation
+    traceBtn.addEventListener('click', () => {
+      if (traceTimer) { stopTrace(); return; }
+      const steps = SAMPLES[currentFile].traceSteps;
+      traceStepIdx = 0;
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const runStep = () => {
+        const s = steps[traceStepIdx];
+        selectRegion(s.region, { bytes: s.bytes, pt: s.pt, opIdx: s.opIdx, status: s.status, detail: s.detail });
+        traceStepIdx = (traceStepIdx + 1) % steps.length;
+      };
+      runStep();
+      if (!reduced) {
+        traceBtn.textContent = '■ Stop Trace';
+        traceTimer = setInterval(runStep, 1100);
+      }
+    });
+
+    switchFile('sqlite');
+  </script>
+</body>
+</html>
