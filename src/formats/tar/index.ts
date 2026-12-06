@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'tar',
   name: 'TAR Archive',
   extensions: ['tar'],
-  tagline: 'USTAR headers and 512-byte block alignment',
+  tagline: 'Inspect USTAR header fields, verify checksums, and trace 512-byte block alignment',
   detect: detectTar,
   parse: parseTar,
   Lens: TarLens,
