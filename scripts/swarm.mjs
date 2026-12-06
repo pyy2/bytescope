@@ -98,7 +98,7 @@ function runWorker(spec, model) {
       '-s',
       'workspace-write',
       '-c',
-      'model_reasoning_effort="xhigh"',
+      'model_reasoning_effort="max"',
       '--trust',
       '--ephemeral',
       '-o',
@@ -127,6 +127,34 @@ function runWorker(spec, model) {
       }
 
       try {
+        const modifiedTracked = execFileSync('git', ['diff', '--name-only', 'HEAD'], {
+          cwd: wtPath,
+          encoding: 'utf8',
+        })
+          .trim()
+          .split('\n')
+          .filter(Boolean);
+
+        const initialStatus = execFileSync('git', ['status', '--porcelain', '-uall'], {
+          cwd: wtPath,
+          encoding: 'utf8',
+        }).trim();
+        const untrackedOutside = initialStatus
+          .split('\n')
+          .filter((l) => l.startsWith('?? '))
+          .map((l) => l.slice(3).trim())
+          .filter((f) => !f.startsWith(`src/formats/${spec.slug}/`));
+
+        if (
+          untrackedOutside.length > 0 &&
+          modifiedTracked.every((f) => f.startsWith(`src/formats/${spec.slug}/`)) &&
+          fs.existsSync(path.join(wtPath, 'src', 'formats', spec.slug, 'index.ts'))
+        ) {
+          for (const f of untrackedOutside) {
+            fs.rmSync(path.join(wtPath, f), { recursive: true, force: true });
+          }
+        }
+
         const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
           cwd: wtPath,
           encoding: 'utf8',
