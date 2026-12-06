@@ -101,7 +101,6 @@ function runWorker(spec, model, effort) {
       'workspace-write',
       '-c',
       `model_reasoning_effort="${effort}"`,
-      '--trust',
       '--ephemeral',
       '-o',
       summaryFile,
@@ -113,10 +112,10 @@ function runWorker(spec, model, effort) {
     const logStream = fs.createWriteStream(logFile);
     const child = spawn(CODEX_BIN, codexArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderrTail = '';
-    child.stdout.pipe(logStream);
+    child.stdout.pipe(logStream, { end: false });
     child.stderr.on('data', (d) => {
       const s = d.toString();
-      logStream.write(s);
+      if (!logStream.writableEnded) logStream.write(s);
       stderrTail = (stderrTail + s).slice(-1000);
     });
 
