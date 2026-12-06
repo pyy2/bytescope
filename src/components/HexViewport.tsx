@@ -14,6 +14,8 @@ interface HexViewportProps {
   regions: ByteRegion[];
   selection: SelectionState;
   onSelect: (next: Partial<SelectionState>) => void;
+  modifiedOffsets?: ReadonlySet<number>;
+  onEditByte?: (offset: number, newValue: number) => void;
 }
 
 const BYTES_PER_ROW = 16;
@@ -26,10 +28,24 @@ export const HexViewport: React.FC<HexViewportProps> = ({
   regions,
   selection,
   onSelect,
+  modifiedOffsets,
+  onEditByte,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const patchInputRef = useRef<HTMLInputElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [jumpText, setJumpText] = useState('');
+  const [patchText, setPatchText] = useState('');
+
+  const selectedByteIdx = selection.activeBytes[0] ?? null;
+
+  useEffect(() => {
+    if (selectedByteIdx !== null && selectedByteIdx >= 0 && selectedByteIdx < bytes.length) {
+      setPatchText(hex2(bytes[selectedByteIdx]));
+    } else {
+      setPatchText('');
+    }
+  }, [selectedByteIdx, bytes]);
 
   const sortedRegions = useMemo(() => flattenRegions(regions), [regions]);
   const totalRows = Math.max(1, Math.ceil(bytes.length / BYTES_PER_ROW));
@@ -73,6 +89,17 @@ export const HexViewport: React.FC<HexViewportProps> = ({
     });
   };
 
+  const handlePatch = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onEditByte || selectedByteIdx === null || selectedByteIdx < 0 || selectedByteIdx >= bytes.length) return;
+    const cleaned = patchText.trim().replace(/^0x/i, '');
+    if (!/^[0-9a-fA-F]{1,2}$/.test(cleaned)) return;
+    const val = Number.parseInt(cleaned, 16);
+    if (!Number.isNaN(val) && val >= 0 && val <= 255) {
+      onEditByte(selectedByteIdx, val);
+    }
+  };
+
   const rows: React.ReactNode[] = [];
   for (let row = startRow; row <= endRow; row++) {
     const base = row * BYTES_PER_ROW;
@@ -91,6 +118,7 @@ export const HexViewport: React.FC<HexViewportProps> = ({
       const reg = findRegionAtOffset(sortedRegions, idx);
       const isSelectedRegion = Boolean(reg && reg.id === selection.regionId);
       const isExact = activeByteSet.has(idx);
+      const isModified = Boolean(modifiedOffsets?.has(idx));
       const tintClass = reg ? `region-tint-${reg.colorIndex}` : '';
 
       byteButtons.push(
@@ -104,6 +132,16 @@ export const HexViewport: React.FC<HexViewportProps> = ({
               hoverByte: idx,
             })
           }
+          onDoubleClick={() => {
+            onSelect({
+              regionId: reg?.id ?? null,
+              activeBytes: [idx],
+              hoverByte: idx,
+            });
+            setPatchText(hex2(b));
+            patchInputRef.current?.focus();
+            patchInputRef.current?.select();
+          }}
           onMouseEnter={() =>
             onSelect({
               regionId: reg?.id ?? selection.regionId,
@@ -115,8 +153,9 @@ export const HexViewport: React.FC<HexViewportProps> = ({
             opacity: !selection.regionId || isSelectedRegion || isExact ? 1 : 0.48,
             outline: isExact ? '2px solid var(--text)' : undefined,
             outlineOffset: isExact ? '-1px' : undefined,
+            borderBottom: isModified ? '2px solid var(--c5)' : undefined,
           }}
-          aria-label={`Offset ${hexOffset(idx)} value 0x${hex2(b)}${reg ? ` ${reg.name}` : ''}`}
+          aria-label={`Offset ${hexOffset(idx)} value 0x${hex2(b)}${reg ? ` ${reg.name}` : ''}${isModified ? ' (modified)' : ''}`}
         >
           {hex2(b)}
         </button>,
@@ -162,19 +201,46 @@ export const HexViewport: React.FC<HexViewportProps> = ({
             {bytes.length.toLocaleString()} bytes
           </span>
         </div>
-        <form onSubmit={handleJump} className="flex items-center gap-1.5">
-          <label htmlFor="hex-jump-input" className="text-xs text-[var(--muted)]">
-            Jump hex
-          </label>
-          <input
-            id="hex-jump-input"
-            type="text"
-            value={jumpText}
-            onChange={(e) => setJumpText(e.target.value)}
-            placeholder="0x2C"
-            className="w-20 px-2 py-0.5 text-xs font-mono rounded border border-[var(--border)] bg-[var(--surface)]"
-          />
-        </form>
+        <div className="flex flex-wrap items-center gap-3">
+          {onEditByte && (
+            <form onSubmit={handlePatch} className="flex items-center gap-1.5">
+              <label htmlFor="patch-byte-input" className="text-xs text-[var(--muted)] font-mono">
+                {selectedByteIdx !== null ? `Patch ${hexOffset(selectedByteIdx)}` : 'Patch byte'}
+              </label>
+              <input
+                ref={patchInputRef}
+                id="patch-byte-input"
+                type="text"
+                maxLength={4}
+                disabled={selectedByteIdx === null}
+                value={patchText}
+                onChange={(e) => setPatchText(e.target.value)}
+                placeholder="FF"
+                className="w-12 px-1.5 py-0.5 text-xs font-mono rounded border border-[var(--border)] bg-[var(--surface)] disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={selectedByteIdx === null}
+                className="px-2 py-0.5 text-xs font-medium rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
+              >
+                Apply
+              </button>
+            </form>
+          )}
+          <form onSubmit={handleJump} className="flex items-center gap-1.5">
+            <label htmlFor="hex-jump-input" className="text-xs text-[var(--muted)]">
+              Jump hex
+            </label>
+            <input
+              id="hex-jump-input"
+              type="text"
+              value={jumpText}
+              onChange={(e) => setJumpText(e.target.value)}
+              placeholder="0x2C"
+              className="w-20 px-2 py-0.5 text-xs font-mono rounded border border-[var(--border)] bg-[var(--surface)]"
+            />
+          </form>
+        </div>
       </div>
 
       <div

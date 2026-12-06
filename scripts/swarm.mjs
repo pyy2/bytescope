@@ -22,7 +22,7 @@ function getBuiltSlugs() {
 }
 
 function parseArgs(argv) {
-  const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6.2-astra', effort: 'high', merge: true };
+  const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6.2-astra', effort: 'xhigh', upgrade: false, merge: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--list') args.list = true;
@@ -31,6 +31,7 @@ function parseArgs(argv) {
     else if (a === '--concurrency') args.concurrency = Math.max(1, Number(argv[++i]) || 4);
     else if (a === '--model') args.model = argv[++i];
     else if (a === '--effort') args.effort = argv[++i];
+    else if (a === '--upgrade') args.upgrade = true;
     else if (a === '--no-merge') args.merge = false;
   }
   return args;
@@ -40,7 +41,7 @@ function printList() {
   const built = getBuiltSlugs();
   console.log(`\nByteScope Format Registry — ${built.size} built, ${BACKLOG.length} in backlog\n`);
   console.log(`Built-in / Completed: ${[...built].sort().join(', ') || '(none)'}\n`);
-  for (const wave of [1, 2, 3, 4]) {
+  for (const wave of [1, 2, 3, 4, 5, 6]) {
     const items = BACKLOG.filter((f) => f.wave === wave);
     console.log(`Wave ${wave}:`);
     for (const item of items) {
@@ -51,23 +52,26 @@ function printList() {
   }
 }
 
-function buildPrompt(spec) {
+function buildPrompt(spec, upgrade = false) {
+  const lead = upgrade
+    ? `Upgrade and substantially deepen the existing "${spec.name}" (${spec.slug}) plugin in src/formats/${spec.slug}/ into a flagship 400-700 line implementation: expand binary field decoding, add richer interactive SVG/visual diagrams in Lens.tsx (not simple text cards), add deeper forensic diagnostics, and expand __tests__/parser.test.ts while keeping all exports compatible with FormatPlugin.`
+    : `Implement the "${spec.name}" (${spec.slug}) format plugin for ByteScope in src/formats/${spec.slug}/.`;
   return [
-    `Implement the "${spec.name}" (${spec.slug}) format plugin for ByteScope in src/formats/${spec.slug}/.`,
+    lead,
     `Read AGENTS.md and src/formats/wasm/ as a reference before writing code.`,
     `Requirements:`,
     `- Strictly create/edit files ONLY inside src/formats/${spec.slug}/ (index.ts, parser.ts, Lens.tsx, sample.ts, __tests__/parser.test.ts).`,
     `- Do NOT run git add or git commit; leave your files in src/formats/${spec.slug}/ uncommitted so the harness can verify and commit them.`,
     `- Magic / extensions: ${spec.magic} | extensions: ${spec.extensions.join(', ')}.`,
     `- Focus areas & visual lens: ${spec.focus}.`,
-    `- Make detect(bytes, fileName) strict: if your format has no fixed magic bytes (e.g., dns, bson, msgpack, cbor, protobuf), validate framing carefully and avoid matching known magic headers (PNG, SQLite, WASM, PDF, ZIP, ELF) when fileName does not match your extensions.`,
+    `- Make detect(bytes, fileName) strict: if your format has no fixed magic bytes (e.g., dns, bson, msgpack, cbor, protobuf, safetensors), validate framing carefully and avoid matching known magic headers (PNG, SQLite, WASM, PDF, ZIP, ELF) when fileName does not match your extensions.`,
     `- Write clean, readable multi-line TypeScript/TSX (do not minify onto single lines) with a rich, interactive SVG/visual Lens.`,
     `- Include at least 2 SampleFixture builders (1 clean canonical specimen + 1 forensic/corrupt/bloated edge-case specimen).`,
     `- Run "./node_modules/.bin/vitest run src/formats/${spec.slug}" and "./node_modules/.bin/tsc --noEmit" and ensure both pass with 0 errors before finishing.`,
   ].join('\n');
 }
 
-function runWorker(spec, model, effort) {
+function runWorker(spec, model, effort, upgrade) {
   return new Promise((resolve) => {
     const wtPath = path.join(WORKTREES_DIR, spec.slug);
     const branch = `feat/format-${spec.slug}`;
@@ -107,7 +111,7 @@ function runWorker(spec, model, effort) {
       summaryFile,
     ];
     if (model) codexArgs.push('-m', model);
-    codexArgs.push(buildPrompt(spec));
+    codexArgs.push(buildPrompt(spec, upgrade));
 
     console.log(`[start] ${spec.slug} -> ${branch} (log: .worktrees/${spec.slug}.log)`);
     const logStream = fs.createWriteStream(logFile);
@@ -140,7 +144,7 @@ function runWorker(spec, model, effort) {
         const initialStatus = execFileSync('git', ['status', '--porcelain', '-uall'], {
           cwd: wtPath,
           encoding: 'utf8',
-        }).trim();
+        }).replace(/[\r\n]+$/, '');
         const untrackedOutside = initialStatus
           .split('\n')
           .filter((l) => l.startsWith('?? '))
@@ -160,7 +164,7 @@ function runWorker(spec, model, effort) {
         const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
           cwd: wtPath,
           encoding: 'utf8',
-        }).trim();
+        }).replace(/[\r\n]+$/, '');
         const uncommitted = statusOut
           .split('\n')
           .filter(Boolean)
@@ -231,7 +235,7 @@ async function main() {
   const running = new Set();
 
   for (const spec of queue) {
-    const p = runWorker(spec, args.model, args.effort).then((res) => {
+    const p = runWorker(spec, args.model, args.effort, args.upgrade).then((res) => {
       running.delete(p);
       results.push(res);
     });

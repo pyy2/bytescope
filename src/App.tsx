@@ -1,15 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { FileUp, Lock, Layers } from 'lucide-react';
+import { Download, FileUp, Lock, Layers, RotateCcw } from 'lucide-react';
 import { detectFormat, getAllFormats } from './core/registry';
 import { findRegionAtOffset, flattenRegions, formatByteSize, hexOffset, regionColorVar } from './core/rangeIndex';
 import type { SelectionState } from './core/types';
 import { HexViewport } from './components/HexViewport';
 import { BloatBar } from './components/BloatBar';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import { EntropyMinimap } from './components/EntropyMinimap';
 
 interface LoadedFile {
   fileName: string;
   bytes: Uint8Array;
+  originalBytes: Uint8Array;
   sampleKey: string | null;
   formatHint: string | null;
 }
@@ -32,14 +34,22 @@ export const App: React.FC = () => {
   const [loaded, setLoaded] = useState<LoadedFile>(() => {
     const first = allSamples[0];
     if (first) {
+      const built = first.sample.build();
       return {
         fileName: first.sample.fileName,
-        bytes: first.sample.build(),
+        bytes: built,
+        originalBytes: new Uint8Array(built),
         sampleKey: first.key,
         formatHint: first.formatId,
       };
     }
-    return { fileName: 'empty.bin', bytes: new Uint8Array(0), sampleKey: null, formatHint: null };
+    return {
+      fileName: 'empty.bin',
+      bytes: new Uint8Array(0),
+      originalBytes: new Uint8Array(0),
+      sampleKey: null,
+      formatHint: null,
+    };
   });
 
   const [sampleFilter, setSampleFilter] = useState('');
@@ -85,12 +95,44 @@ export const App: React.FC = () => {
     setSelection((prev) => ({ ...prev, ...next }));
   };
 
+  const modifiedOffsets = useMemo(() => {
+    const diffs = new Set<number>();
+    const len = Math.min(loaded.bytes.length, loaded.originalBytes.length);
+    for (let i = 0; i < len; i++) {
+      if (loaded.bytes[i] !== loaded.originalBytes[i]) diffs.add(i);
+    }
+    return diffs;
+  }, [loaded.bytes, loaded.originalBytes]);
+
+  const handleEditByte = (offset: number, newValue: number) => {
+    if (offset < 0 || offset >= loaded.bytes.length) return;
+    const next = new Uint8Array(loaded.bytes);
+    next[offset] = newValue & 0xff;
+    setLoaded((prev) => ({ ...prev, bytes: next }));
+  };
+
+  const resetEdits = () => {
+    setLoaded((prev) => ({ ...prev, bytes: new Uint8Array(prev.originalBytes) }));
+  };
+
+  const downloadBinary = () => {
+    const blob = new Blob([new Uint8Array(loaded.bytes)], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = loaded.fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const loadSample = (key: string) => {
     const found = allSamples.find((s) => s.key === key);
     if (!found) return;
+    const built = found.sample.build();
     setLoaded({
       fileName: found.sample.fileName,
-      bytes: found.sample.build(),
+      bytes: built,
+      originalBytes: new Uint8Array(built),
       sampleKey: found.key,
       formatHint: found.formatId,
     });
@@ -99,9 +141,11 @@ export const App: React.FC = () => {
 
   const loadUserFile = async (file: File) => {
     const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
     setLoaded({
       fileName: file.name,
-      bytes: new Uint8Array(buf),
+      bytes,
+      originalBytes: new Uint8Array(bytes),
       sampleKey: null,
       formatHint: null,
     });
@@ -232,7 +276,7 @@ export const App: React.FC = () => {
 
         {/* Active file banner */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono font-semibold text-sm">{loaded.fileName}</span>
             <span className="px-2 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] font-mono">
               {parsed.formatName}
@@ -240,6 +284,29 @@ export const App: React.FC = () => {
             <span className="text-[var(--muted)] font-mono">
               {formatByteSize(loaded.bytes.length)}
             </span>
+            {modifiedOffsets.size > 0 && (
+              <>
+                <span className="px-2 py-0.5 rounded font-mono border border-[var(--c5)] region-tint-5">
+                  {modifiedOffsets.size} patched
+                </span>
+                <button
+                  type="button"
+                  onClick={resetEdits}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  Reset Edits
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={downloadBinary}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] cursor-pointer"
+            >
+              <Download className="w-3 h-3" aria-hidden="true" />
+              Download Binary
+            </button>
           </div>
           <p className="text-[var(--muted)]">{parsed.summary}</p>
         </div>
@@ -288,13 +355,29 @@ export const App: React.FC = () => {
             />
           </div>
 
-          {/* Right: Virtualized Hex Map + Decoded Fields Table */}
+          {/* Right: Entropy Minimap + Virtualized Hex Map + Decoded Fields Table */}
           <div className="lg:col-span-6 space-y-4 isolated-pane min-w-0">
+            <EntropyMinimap
+              bytes={loaded.bytes}
+              regions={parsed.regions}
+              activeByte={selection.activeBytes[0] ?? selection.hoverByte}
+              onJumpOffset={(offset) => {
+                const reg = findRegionAtOffset(sortedRegions, offset);
+                updateSelection({
+                  regionId: reg?.id ?? null,
+                  activeBytes: [offset],
+                  hoverByte: offset,
+                });
+              }}
+            />
+
             <HexViewport
               bytes={loaded.bytes}
               regions={parsed.regions}
               selection={{ ...selection, regionId: effectiveRegionId }}
               onSelect={updateSelection}
+              modifiedOffsets={modifiedOffsets}
+              onEditByte={handleEditByte}
             />
 
             {selectedRegion && (
