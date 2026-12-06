@@ -7,6 +7,9 @@ export const format: FormatPlugin = {
   id: 'macho',
   name: 'Mach-O Binary',
   extensions: ['dylib', 'macho'],
-  tagline: 'Architecture slices, segments and dynamic libraries',
-  detect, parse, Lens, samples,
+  tagline: 'Universal slice directory, 64-bit segments and linked libraries',
+  detect,
+  parse,
+  Lens,
+  samples,
 };
