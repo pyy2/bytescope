@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'zip',
   name: 'ZIP Archive',
   extensions: ['zip', 'jar', 'docx'],
-  tagline: 'Trace archive members from local headers to the central directory',
+  tagline: 'Follow directory pointers, compare member sizes, and locate bytes outside the archive',
   detect: detectZip,
   parse: parseZip,
   Lens: ZipLens,
