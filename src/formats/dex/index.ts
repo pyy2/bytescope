@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'dex',
   name: 'Android DEX',
   extensions: ['dex'],
-  tagline: 'Dalvik header integrity and identifier pools',
+  tagline: 'Verify DEX integrity and trace member references through five ID pools',
   detect: detectDex,
   parse: parseDex,
   Lens: DexLens,
