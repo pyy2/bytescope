@@ -112,7 +112,7 @@ export function getAllFormats(): FormatPlugin[] {
   return registeredFormats;
 }
 
-const HEURISTIC_IDS = new Set(['dns', 'bson', 'msgpack', 'cbor', 'protobuf', 'safetensors']);
+const HEURISTIC_IDS = new Set(['dns', 'bson', 'msgpack', 'cbor', 'protobuf', 'safetensors', 'onnx']);
 
 export function detectFormat(bytes: Uint8Array, fileName?: string): FormatPlugin {
   const ext = fileName?.includes('.') ? fileName.split('.').pop()?.toLowerCase() : undefined;

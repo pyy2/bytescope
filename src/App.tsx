@@ -8,6 +8,17 @@ import { BloatBar } from './components/BloatBar';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { EntropyMinimap } from './components/EntropyMinimap';
 
+const AI_MODEL_FORMAT_IDS = new Set([
+  'gguf',
+  'safetensors',
+  'pickle',
+  'pytorch',
+  'onnx',
+  'keras',
+  'tflite',
+  'npy',
+]);
+
 interface LoadedFile {
   fileName: string;
   bytes: Uint8Array;
@@ -53,18 +64,21 @@ export const App: React.FC = () => {
   });
 
   const [sampleFilter, setSampleFilter] = useState('');
+  const [aiOnly, setAiOnly] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
   const visibleSamples = useMemo(() => {
     const q = sampleFilter.trim().toLowerCase();
-    if (!q) return allSamples;
-    return allSamples.filter(
-      (item) =>
+    return allSamples.filter((item) => {
+      if (aiOnly && !AI_MODEL_FORMAT_IDS.has(item.formatId)) return false;
+      if (!q) return true;
+      return (
         item.sample.fileName.toLowerCase().includes(q) ||
         item.formatName.toLowerCase().includes(q) ||
-        item.formatId.toLowerCase().includes(q),
-    );
-  }, [allSamples, sampleFilter]);
+        item.formatId.toLowerCase().includes(q)
+      );
+    });
+  }, [allSamples, sampleFilter, aiOnly]);
 
   const plugin = useMemo(() => {
     if (loaded.formatHint) {
@@ -226,8 +240,8 @@ export const App: React.FC = () => {
         aria-label="Built-in sample files"
         className="border-b border-[var(--border)] bg-[var(--surface)] px-4"
       >
-        <div className="max-w-7xl mx-auto flex items-center gap-3">
-          <div className="shrink-0 py-1.5">
+        <div className="max-w-7xl mx-auto flex items-center gap-2">
+          <div className="shrink-0 py-1.5 flex items-center gap-2">
             <label htmlFor="format-filter" className="sr-only">
               Filter sample files
             </label>
@@ -239,6 +253,20 @@ export const App: React.FC = () => {
               placeholder={`Filter ${formats.length} formats...`}
               className="w-36 sm:w-44 px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--surface-2)]"
             />
+            <button
+              type="button"
+              aria-pressed={aiOnly}
+              onClick={() => setAiOnly((v) => !v)}
+              className="px-2.5 py-1 text-xs font-medium rounded border cursor-pointer shrink-0"
+              style={{
+                borderColor: aiOnly ? 'var(--accent)' : 'var(--border)',
+                backgroundColor: aiOnly
+                  ? 'color-mix(in oklab, var(--accent) 18%, transparent)'
+                  : 'var(--surface-2)',
+              }}
+            >
+              AI / HF Models
+            </button>
           </div>
           <div
             role="tablist"

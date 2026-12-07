@@ -41,7 +41,7 @@ function printList() {
   const built = getBuiltSlugs();
   console.log(`\nByteScope Format Registry — ${built.size} built, ${BACKLOG.length} in backlog\n`);
   console.log(`Built-in / Completed: ${[...built].sort().join(', ') || '(none)'}\n`);
-  for (const wave of [1, 2, 3, 4, 5, 6]) {
+  for (const wave of [1, 2, 3, 4, 5, 6, 7]) {
     const items = BACKLOG.filter((f) => f.wave === wave);
     console.log(`Wave ${wave}:`);
     for (const item of items) {
@@ -110,8 +110,9 @@ function runWorker(spec, model, effort, upgrade) {
       '-o',
       summaryFile,
     ];
+    const existsAlready = fs.existsSync(path.join(wtPath, 'src', 'formats', spec.slug, 'index.ts'));
     if (model) codexArgs.push('-m', model);
-    codexArgs.push(buildPrompt(spec, upgrade));
+    codexArgs.push(buildPrompt(spec, Boolean(upgrade && existsAlready)));
 
     console.log(`[start] ${spec.slug} -> ${branch} (log: .worktrees/${spec.slug}.log)`);
     const logStream = fs.createWriteStream(logFile);
