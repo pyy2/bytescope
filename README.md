@@ -63,3 +63,9 @@ npm run swarm:run -- --wave 7 --concurrency 8 --effort xhigh
 ```
 
 See [AGENTS.md](./AGENTS.md) for the format plugin contract and [docs/prototype/bytescope_demo.html](./docs/prototype/bytescope_demo.html) for the original standalone interactive prototype.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
