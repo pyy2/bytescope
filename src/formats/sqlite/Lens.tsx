@@ -28,7 +28,6 @@ export const SqliteLens: React.FC<LensProps> = ({ parsed, selection, onSelect })
             <g
               key={r.id}
               onClick={() => onSelect({ regionId: r.id, activeBytes: [r.start] })}
-              onMouseEnter={() => onSelect({ regionId: r.id })}
               className="cursor-pointer"
               opacity={hot || !activeId ? 1 : 0.5}
             >

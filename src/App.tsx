@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FileUp, Lock, Layers, RotateCcw } from 'lucide-react';
 import { detectFormat, getAllFormats } from './core/registry';
 import { findRegionAtOffset, flattenRegions, formatByteSize, hexOffset, regionColorVar } from './core/rangeIndex';
@@ -20,11 +20,16 @@ const AI_MODEL_FORMAT_IDS = new Set([
 ]);
 
 interface LoadedFile {
+  loadId: number;
   fileName: string;
   bytes: Uint8Array;
   originalBytes: Uint8Array;
   sampleKey: string | null;
   formatHint: string | null;
+}
+
+function isFileDrag(dt: DataTransfer | null): boolean {
+  return Boolean(dt && Array.from(dt.types ?? []).includes('Files'));
 }
 
 export const App: React.FC = () => {
@@ -42,11 +47,14 @@ export const App: React.FC = () => {
     [formats],
   );
 
+  const loadSeqRef = useRef(1);
+
   const [loaded, setLoaded] = useState<LoadedFile>(() => {
     const first = allSamples[0];
     if (first) {
       const built = first.sample.build();
       return {
+        loadId: 1,
         fileName: first.sample.fileName,
         bytes: built,
         originalBytes: new Uint8Array(built),
@@ -55,6 +63,7 @@ export const App: React.FC = () => {
       };
     }
     return {
+      loadId: 1,
       fileName: 'empty.bin',
       bytes: new Uint8Array(0),
       originalBytes: new Uint8Array(0),
@@ -66,6 +75,18 @@ export const App: React.FC = () => {
   const [sampleFilter, setSampleFilter] = useState('');
   const [aiOnly, setAiOnly] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isLoadingFile, setIsLoadingFile] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const clearDrag = () => setIsDragging(false);
+    window.addEventListener('dragend', clearDrag);
+    window.addEventListener('blur', clearDrag);
+    return () => {
+      window.removeEventListener('dragend', clearDrag);
+      window.removeEventListener('blur', clearDrag);
+    };
+  }, []);
 
   const visibleSamples = useMemo(() => {
     const q = sampleFilter.trim().toLowerCase();
@@ -101,9 +122,36 @@ export const App: React.FC = () => {
     hoverByte: null,
   });
 
-  const effectiveRegionId = selection.regionId ?? parsed.regions[0]?.id ?? null;
-  const selectedRegion =
-    sortedRegions.find((r) => r.id === effectiveRegionId) ?? parsed.regions[0] ?? null;
+  const explicitRegion = selection.regionId
+    ? sortedRegions.find((r) => r.id === selection.regionId) ?? null
+    : null;
+  const selectedRegion = explicitRegion ?? parsed.regions[0] ?? null;
+  const effectiveRegionId = selectedRegion?.id ?? null;
+
+  const sanitizedActiveBytes = useMemo(
+    () =>
+      selection.activeBytes.filter(
+        (b) => Number.isInteger(b) && b >= 0 && b < loaded.bytes.length,
+      ),
+    [selection.activeBytes, loaded.bytes.length],
+  );
+
+  const sanitizedHoverByte =
+    selection.hoverByte !== null &&
+    Number.isInteger(selection.hoverByte) &&
+    selection.hoverByte >= 0 &&
+    selection.hoverByte < loaded.bytes.length
+      ? selection.hoverByte
+      : null;
+
+  const normalizedSelection = useMemo<SelectionState>(
+    () => ({
+      regionId: effectiveRegionId,
+      activeBytes: sanitizedActiveBytes,
+      hoverByte: sanitizedHoverByte,
+    }),
+    [effectiveRegionId, sanitizedActiveBytes, sanitizedHoverByte],
+  );
 
   const updateSelection = (next: Partial<SelectionState>) => {
     setSelection((prev) => ({ ...prev, ...next }));
@@ -142,8 +190,12 @@ export const App: React.FC = () => {
   const loadSample = (key: string) => {
     const found = allSamples.find((s) => s.key === key);
     if (!found) return;
+    const seq = ++loadSeqRef.current;
     const built = found.sample.build();
+    setIsLoadingFile(false);
+    setLoadError(null);
     setLoaded({
+      loadId: seq,
       fileName: found.sample.fileName,
       bytes: built,
       originalBytes: new Uint8Array(built),
@@ -154,31 +206,48 @@ export const App: React.FC = () => {
   };
 
   const loadUserFile = async (file: File) => {
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    setLoaded({
-      fileName: file.name,
-      bytes,
-      originalBytes: new Uint8Array(bytes),
-      sampleKey: null,
-      formatHint: null,
-    });
-    setSelection({ regionId: null, activeBytes: [], hoverByte: null });
+    const seq = ++loadSeqRef.current;
+    setIsLoadingFile(true);
+    setLoadError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      if (seq !== loadSeqRef.current) return;
+      const bytes = new Uint8Array(buf);
+      const detected = detectFormat(bytes, file.name);
+      setLoaded({
+        loadId: seq,
+        fileName: file.name,
+        bytes,
+        originalBytes: new Uint8Array(bytes),
+        sampleKey: null,
+        formatHint: detected.id !== 'raw' ? detected.id : null,
+      });
+      setSelection({ regionId: null, activeBytes: [], hoverByte: null });
+      setIsLoadingFile(false);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setIsLoadingFile(false);
+      setLoadError(err instanceof Error ? err.message : 'Failed to read file.');
+    }
   };
 
+  const activeVisibleTabIdx = visibleSamples.findIndex((s) => s.key === loaded.sampleKey);
+  const rovingTabIdx = activeVisibleTabIdx >= 0 ? activeVisibleTabIdx : 0;
+
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const currentIdx = visibleSamples.findIndex((s) => s.key === loaded.sampleKey);
-    if (currentIdx === -1 || visibleSamples.length === 0) return;
-    let nextIdx = currentIdx;
-    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % visibleSamples.length;
-    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + visibleSamples.length) % visibleSamples.length;
+    if (visibleSamples.length === 0) return;
+    const tabs = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const focusedIdx = tabs.indexOf(document.activeElement as HTMLButtonElement);
+    const baseIdx = focusedIdx >= 0 ? focusedIdx : rovingTabIdx;
+    let nextIdx = baseIdx;
+    if (e.key === 'ArrowRight') nextIdx = (baseIdx + 1) % visibleSamples.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (baseIdx - 1 + visibleSamples.length) % visibleSamples.length;
     else if (e.key === 'Home') nextIdx = 0;
     else if (e.key === 'End') nextIdx = visibleSamples.length - 1;
     else return;
     e.preventDefault();
     loadSample(visibleSamples[nextIdx].key);
-    const btn = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx];
-    btn?.focus();
+    tabs[nextIdx]?.focus();
   };
 
   const LensComponent = plugin.Lens;
@@ -186,12 +255,27 @@ export const App: React.FC = () => {
   return (
     <div
       className="min-h-screen flex flex-col"
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
+        if (!isFileDrag(e.dataTransfer)) return;
         e.preventDefault();
         setIsDragging(true);
       }}
-      onDragLeave={() => setIsDragging(false)}
+      onDragOver={(e) => {
+        if (!isFileDrag(e.dataTransfer)) return;
+        e.preventDefault();
+        if (!isDragging) setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (!next || !e.currentTarget.contains(next)) {
+          setIsDragging(false);
+        }
+      }}
       onDrop={(e) => {
+        if (!isFileDrag(e.dataTransfer)) {
+          setIsDragging(false);
+          return;
+        }
         e.preventDefault();
         setIsDragging(false);
         const file = e.dataTransfer.files?.[0];
@@ -227,7 +311,8 @@ export const App: React.FC = () => {
               type="file"
               className="sr-only"
               onChange={(e) => {
-                const file = e.target.files?.[0];
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
                 if (file) void loadUserFile(file);
               }}
             />
@@ -274,7 +359,7 @@ export const App: React.FC = () => {
             onKeyDown={handleTabKeyDown}
             className="flex-1 flex items-center gap-1 overflow-x-auto whitespace-nowrap"
           >
-            {visibleSamples.map((item) => {
+            {visibleSamples.map((item, idx) => {
               const isSelected = loaded.sampleKey === item.key;
               return (
                 <button
@@ -283,7 +368,7 @@ export const App: React.FC = () => {
                   role="tab"
                   id={`tab-${item.key}`}
                   aria-selected={isSelected}
-                  tabIndex={isSelected ? 0 : -1}
+                  tabIndex={idx === rovingTabIdx ? 0 : -1}
                   onClick={() => loadSample(item.key)}
                   className="px-3 py-2 text-xs font-mono cursor-pointer shrink-0"
                 >
@@ -302,10 +387,31 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {loadError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--c6)] region-tint-6 px-3 py-2 text-xs"
+          >
+            <span>Failed to load file: {loadError}</span>
+            <button
+              type="button"
+              onClick={() => setLoadError(null)}
+              className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* Active file banner */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono font-semibold text-sm">{loaded.fileName}</span>
+            {isLoadingFile && (
+              <span className="px-2 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] font-mono text-[var(--muted)]">
+                Loading file…
+              </span>
+            )}
             <span className="px-2 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] font-mono">
               {parsed.formatName}
             </span>
@@ -348,9 +454,10 @@ export const App: React.FC = () => {
               className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3"
             >
               <LensComponent
+                key={loaded.loadId}
                 bytes={loaded.bytes}
                 parsed={parsed}
-                selection={{ ...selection, regionId: effectiveRegionId }}
+                selection={normalizedSelection}
                 onSelect={updateSelection}
               />
             </section>
@@ -371,10 +478,15 @@ export const App: React.FC = () => {
             <DiagnosticsPanel
               diagnostics={parsed.diagnostics}
               onJump={(start, end) => {
-                const reg = findRegionAtOffset(sortedRegions, start);
+                if (loaded.bytes.length === 0) return;
+                const clampedStart = Math.max(0, Math.min(loaded.bytes.length - 1, start));
+                const clampedEnd = Math.max(
+                  clampedStart,
+                  Math.min(loaded.bytes.length - 1, end ?? clampedStart, clampedStart + 15),
+                );
+                const reg = findRegionAtOffset(sortedRegions, clampedStart);
                 const bytesList: number[] = [];
-                const limit = Math.min(end ?? start, start + 15);
-                for (let b = start; b <= limit; b++) bytesList.push(b);
+                for (let b = clampedStart; b <= clampedEnd; b++) bytesList.push(b);
                 updateSelection({
                   regionId: reg?.id ?? null,
                   activeBytes: bytesList,
@@ -388,13 +500,15 @@ export const App: React.FC = () => {
             <EntropyMinimap
               bytes={loaded.bytes}
               regions={parsed.regions}
-              activeByte={selection.activeBytes[0] ?? selection.hoverByte}
+              activeByte={normalizedSelection.activeBytes[0] ?? normalizedSelection.hoverByte}
               onJumpOffset={(offset) => {
-                const reg = findRegionAtOffset(sortedRegions, offset);
+                if (loaded.bytes.length === 0) return;
+                const clamped = Math.max(0, Math.min(loaded.bytes.length - 1, offset));
+                const reg = findRegionAtOffset(sortedRegions, clamped);
                 updateSelection({
                   regionId: reg?.id ?? null,
-                  activeBytes: [offset],
-                  hoverByte: offset,
+                  activeBytes: [clamped],
+                  hoverByte: clamped,
                 });
               }}
             />
@@ -402,10 +516,11 @@ export const App: React.FC = () => {
             <HexViewport
               bytes={loaded.bytes}
               regions={parsed.regions}
-              selection={{ ...selection, regionId: effectiveRegionId }}
+              selection={normalizedSelection}
               onSelect={updateSelection}
               modifiedOffsets={modifiedOffsets}
               onEditByte={handleEditByte}
+              resetKey={loaded.loadId}
             />
 
             {selectedRegion && (

@@ -21,13 +21,28 @@ function getBuiltSlugs() {
   );
 }
 
-function parseArgs(argv) {
+const activeChildren = new Set();
+
+function cleanupActiveChildren() {
+  for (const child of activeChildren) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore already-exited children
+    }
+  }
+  activeChildren.clear();
+}
+
+export function parseArgs(argv) {
   const args = { list: false, wave: null, formats: null, concurrency: 4, model: 'gpt-6.2-astra', effort: 'xhigh', upgrade: false, merge: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--list') args.list = true;
     else if (a === '--wave') args.wave = Number(argv[++i]);
-    else if (a === '--formats') args.formats = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--formats') {
+      args.formats = [...new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean))];
+    }
     else if (a === '--concurrency') args.concurrency = Math.max(1, Number(argv[++i]) || 4);
     else if (a === '--model') args.model = argv[++i];
     else if (a === '--effort') args.effort = argv[++i];
@@ -35,6 +50,28 @@ function parseArgs(argv) {
     else if (a === '--no-merge') args.merge = false;
   }
   return args;
+}
+
+export function deduplicateQueue(queue) {
+  const seen = new Set();
+  const out = [];
+  for (const item of queue) {
+    if (seen.has(item.slug)) continue;
+    seen.add(item.slug);
+    out.push(item);
+  }
+  return out;
+}
+
+export function validatePreflight(rootDir, merge) {
+  if (!merge) return;
+  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: rootDir,
+    encoding: 'utf8',
+  }).trim();
+  if (branch !== 'main') {
+    throw new Error(`Preflight failed: expected root repo on branch "main" for --merge, found "${branch}".`);
+  }
 }
 
 function printList() {
@@ -71,23 +108,33 @@ function buildPrompt(spec, upgrade = false) {
   ].join('\n');
 }
 
-function runWorker(spec, model, effort, upgrade) {
+export function runWorker(spec, model, effort, upgrade, opts = {}) {
   return new Promise((resolve) => {
-    const wtPath = path.join(WORKTREES_DIR, spec.slug);
+    const codexBin = opts.codexBin ?? CODEX_BIN;
+    const worktreesDir = opts.worktreesDir ?? WORKTREES_DIR;
+    const wtPath = path.join(worktreesDir, spec.slug);
     const branch = `feat/format-${spec.slug}`;
-    const summaryFile = path.join(WORKTREES_DIR, `${spec.slug}.summary.txt`);
-    const logFile = path.join(WORKTREES_DIR, `${spec.slug}.log`);
+    const summaryFile = path.join(worktreesDir, `${spec.slug}.summary.txt`);
+    const logFile = path.join(worktreesDir, `${spec.slug}.log`);
     const startedAt = Date.now();
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
 
-    fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-    if (fs.existsSync(wtPath)) {
-      execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: ROOT, stdio: 'ignore' });
-    }
-    execFileSync('git', ['worktree', 'add', '-B', branch, wtPath, 'main'], { cwd: ROOT, stdio: 'pipe' });
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    if (!opts.skipWorktree) {
+      if (fs.existsSync(wtPath)) {
+        execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: ROOT, stdio: 'ignore' });
+      }
+      execFileSync('git', ['worktree', 'add', '-B', branch, wtPath, 'main'], { cwd: ROOT, stdio: 'pipe' });
 
-    const wtNodeModules = path.join(wtPath, 'node_modules');
-    if (!fs.existsSync(wtNodeModules)) {
-      fs.symlinkSync(path.join(ROOT, 'node_modules'), wtNodeModules, 'dir');
+      const wtNodeModules = path.join(wtPath, 'node_modules');
+      if (!fs.existsSync(wtNodeModules)) {
+        fs.symlinkSync(path.join(ROOT, 'node_modules'), wtNodeModules, 'dir');
+      }
     }
 
     const viteTempDir = path.join(ROOT, 'node_modules', '.vite-temp');
@@ -116,7 +163,8 @@ function runWorker(spec, model, effort, upgrade) {
 
     console.log(`[start] ${spec.slug} -> ${branch} (log: .worktrees/${spec.slug}.log)`);
     const logStream = fs.createWriteStream(logFile);
-    const child = spawn(CODEX_BIN, codexArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(codexBin, codexArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    activeChildren.add(child);
     let stderrTail = '';
     child.stdout.pipe(logStream, { end: false });
     child.stderr.on('data', (d) => {
@@ -125,12 +173,22 @@ function runWorker(spec, model, effort, upgrade) {
       stderrTail = (stderrTail + s).slice(-1000);
     });
 
+    child.on('error', (err) => {
+      activeChildren.delete(child);
+      if (!logStream.writableEnded) logStream.end();
+      const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+      console.error(`[fail]  ${spec.slug} (${elapsedSec}s, spawn error: ${err.message})`);
+      finish({ slug: spec.slug, ok: false, reason: err.message });
+    });
+
     child.on('close', (code) => {
-      logStream.end();
+      activeChildren.delete(child);
+      if (!logStream.writableEnded) logStream.end();
+      if (settled) return;
       const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
       if (code !== 0) {
         console.error(`[fail]  ${spec.slug} (${elapsedSec}s, codex exit ${code})`);
-        return resolve({ slug: spec.slug, ok: false, reason: stderrTail || `exit ${code}` });
+        return finish({ slug: spec.slug, ok: false, reason: stderrTail || `exit ${code}` });
       }
 
       try {
@@ -198,10 +256,10 @@ function runWorker(spec, model, effort, upgrade) {
         }
 
         console.log(`[pass]  ${spec.slug} (${elapsedSec}s, ${allTouched.length} files verified & committed on ${branch})`);
-        resolve({ slug: spec.slug, branch, wtPath, ok: true, elapsedSec });
+        finish({ slug: spec.slug, branch, wtPath, ok: true, elapsedSec });
       } catch (err) {
         console.error(`[fail]  ${spec.slug} (${elapsedSec}s): ${err.message}`);
-        resolve({ slug: spec.slug, ok: false, reason: err.message });
+        finish({ slug: spec.slug, ok: false, reason: err.message });
       }
     });
   });
@@ -226,10 +284,22 @@ async function main() {
     queue = BACKLOG.filter((f) => f.wave === args.wave && !built.has(f.slug));
   }
 
+  queue = deduplicateQueue(queue);
+
   if (queue.length === 0) {
     console.log('Nothing to run — all selected formats are already built.');
     return;
   }
+
+  validatePreflight(ROOT, args.merge);
+
+  const onSignal = (sig) => {
+    console.error(`\nReceived ${sig} — terminating ${activeChildren.size} active worker(s)...`);
+    cleanupActiveChildren();
+    process.exit(130);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
   console.log(`Launching ${queue.length} Codex worktree worker(s) (concurrency=${args.concurrency})...`);
   const results = [];
@@ -267,7 +337,10 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    cleanupActiveChildren();
+    console.error(err);
+    process.exit(1);
+  });
+}

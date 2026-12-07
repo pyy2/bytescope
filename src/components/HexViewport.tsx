@@ -16,6 +16,7 @@ interface HexViewportProps {
   onSelect: (next: Partial<SelectionState>) => void;
   modifiedOffsets?: ReadonlySet<number>;
   onEditByte?: (offset: number, newValue: number) => void;
+  resetKey?: number;
 }
 
 const BYTES_PER_ROW = 16;
@@ -30,12 +31,18 @@ export const HexViewport: React.FC<HexViewportProps> = ({
   onSelect,
   modifiedOffsets,
   onEditByte,
+  resetKey,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const patchInputRef = useRef<HTMLInputElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [jumpText, setJumpText] = useState('');
   const [patchText, setPatchText] = useState('');
+
+  useEffect(() => {
+    setScrollTop(0);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [resetKey]);
 
   const selectedByteIdx = selection.activeBytes[0] ?? null;
 
@@ -72,7 +79,9 @@ export const HexViewport: React.FC<HexViewportProps> = ({
     }
   }, [selection.regionId, selection.activeBytes, sortedRegions]);
 
-  const startRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const maxScrollTop = Math.max(0, totalHeight - VIEWPORT_HEIGHT);
+  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+  const startRow = Math.max(0, Math.floor(effectiveScrollTop / ROW_HEIGHT) - OVERSCAN);
   const visibleCount = Math.ceil(VIEWPORT_HEIGHT / ROW_HEIGHT) + OVERSCAN * 2;
   const endRow = Math.min(totalRows - 1, startRow + visibleCount);
 
@@ -144,7 +153,6 @@ export const HexViewport: React.FC<HexViewportProps> = ({
           }}
           onMouseEnter={() =>
             onSelect({
-              regionId: reg?.id ?? selection.regionId,
               hoverByte: idx,
             })
           }
@@ -246,6 +254,7 @@ export const HexViewport: React.FC<HexViewportProps> = ({
       <div
         ref={scrollRef}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onMouseLeave={() => onSelect({ hoverByte: null })}
         className="relative overflow-auto select-none"
         style={{ height: VIEWPORT_HEIGHT }}
       >
