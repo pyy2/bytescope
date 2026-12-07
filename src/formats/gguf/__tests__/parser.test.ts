@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { format } from '../index';
-import { detectGguf, parseGguf, type GgufData } from '../parser';
+import { decodeBlock, detectGguf, readFloat16, parseGguf, type GgufData } from '../parser';
 import { ggufSamples } from '../sample';
 
 const clean = ggufSamples[0].build;
@@ -17,6 +17,7 @@ describe('GGUF LLM Weights', () => {
     for (const bytes of [
       new Uint8Array(), clean().subarray(0, 3), new Uint8Array([0, 97, 115, 109]),
       new Uint8Array([0x89, 0x50, 0x4e, 0x47]), new TextEncoder().encode('FUGG'),
+      ...['%PDF', 'SQLite format 3', 'PK\x03\x04', '\x7fELF'].map(s => new TextEncoder().encode(s)),
     ]) expect(detectGguf(bytes, 'renamed.gguf')).toBe(false);
   });
 
@@ -59,19 +60,134 @@ describe('GGUF LLM Weights', () => {
     expect(parsed.bloat.reduce((sum, s) => sum + s.bytes, 0)).toBe(928);
   });
 
-  it('separates the v2 export gap, nonzero alignment byte, and appended data', () => {
-    const parsed = parseGguf(forensic());
+  it('locates each SSTI indicator beyond the UTF-8 preview and the overflowing tensor axis', () => {
+    const bytes = forensic();
+    const parsed = parseGguf(bytes);
     expect((parsed.data as GgufData).version).toBe(2);
+    expect((parsed.data as GgufData).metadata.at(-1)?.value).not.toContain('__subclasses__');
+    const markers = parsed.diagnostics.filter(d => d.code === 'CHAT_TEMPLATE_SSTI');
+    expect(markers.map(d => new TextDecoder().decode(bytes.subarray(d.start, d.end! + 1)))).toEqual([
+      '__subclasses__', '__globals__', '__builtins__', 'popen', 'os.system',
+    ]);
+    expect(markers.every(d => d.severity === 'warning' && d.message.includes('CVE-2024-34359'))).toBe(true);
     expect(parsed.diagnostics.map(d => [d.code, d.start, d.end])).toEqual([
-      ['UNREFERENCED_GAP', 800, 1055],
-      ['NONZERO_PADDING', 1090, 1090],
-      ['TRAILING_DATA', 1184, 1279],
+      ['CHAT_TEMPLATE_SSTI', 553, 566], ['CHAT_TEMPLATE_SSTI', 568, 578],
+      ['CHAT_TEMPLATE_SSTI', 580, 591], ['CHAT_TEMPLATE_SSTI', 593, 597],
+      ['CHAT_TEMPLATE_SSTI', 599, 607], ['DIMENSION_OVERFLOW', 820, 827],
+      ['UNREFERENCED_GAP', 1152, 1407], ['NONZERO_PADDING', 1442, 1442],
+      ['TENSOR_OUT_OF_BOUNDS', 832, 839], ['TRAILING_DATA', 1536, 1631],
     ]);
     expect(parsed.bloat).toEqual(expect.arrayContaining([
       expect.objectContaining({ label: 'Unreferenced gap', bytes: 256 }),
-      expect.objectContaining({ label: 'Alignment padding', bytes: 51 }),
+      expect.objectContaining({ label: 'Alignment padding', bytes: 54 }),
       expect.objectContaining({ label: 'Trailing data', bytes: 96 }),
     ]));
+  });
+
+  it('anchors array framing and each tensor axis to their encoded bytes', () => {
+    const { regions } = parseGguf(clean());
+    expect(regions.find(r => r.id === 'kv-5')?.fields).toEqual(expect.arrayContaining([
+      { key: 'Key length', value: '21', offset: 227, length: 8 },
+      { key: 'Element type', value: 'STRING', offset: 260, length: 4 },
+      { key: 'Array length', value: '4', offset: 264, length: 8 },
+    ]));
+    expect(regions.find(r => r.id === 'tensor-0')?.fields).toEqual(expect.arrayContaining([
+      { key: 'Dimension 0', value: '256', offset: 354, length: 8 },
+      { key: 'Dimension 1', value: '2', offset: 362, length: 8 },
+    ]));
+  });
+
+  it('scans only string chat templates and ignores longer identifiers and payload bytes', () => {
+    const bytes = forensic();
+    bytes[552] = 95; // Adjacent identifier character before __subclasses__.
+    bytes[598] = 95; // Joins popen and os.system into one identifier sequence.
+    const hits = () => parseGguf(bytes).diagnostics.filter(d => d.code === 'CHAT_TEMPLATE_SSTI');
+    expect(hits().map(d => d.start)).toEqual([568, 580]);
+    bytes[331] = 88; // Rename tokenizer.chat_template.
+    bytes.set(new TextEncoder().encode('__globals__'), 900);
+    expect(hits()).toEqual([]);
+  });
+
+  it('accepts an ordinary chat template and reports a mistyped template at its type tag', () => {
+    const bytes = forensic();
+    const view = new DataView(bytes.buffer);
+    const typeAt = 354;
+    const bodyAt = typeAt + 12;
+    const end = bodyAt + Number(view.getBigUint64(typeAt + 4, true));
+    bytes.fill(32, bodyAt, end);
+    bytes.set(new TextEncoder().encode('{{ bos_token }} {{ message.content }}'), bodyAt);
+    expect(parseGguf(bytes).diagnostics.some(d => d.code.startsWith('CHAT_TEMPLATE'))).toBe(false);
+    view.setUint32(typeAt, 4, true);
+    view.setBigUint64(8, 0n, true);
+    const parsed = parseGguf(bytes.subarray(0, typeAt + 8));
+    expect(parsed.diagnostics).toEqual([expect.objectContaining({
+      code: 'CHAT_TEMPLATE_TYPE', start: typeAt, end: typeAt + 3,
+    })]);
+  });
+
+  it.each([
+    [0, [255], '255'], [1, [255], '-1'], [2, [0, 1], '256'], [3, [255, 255], '-1'],
+    [4, [0, 0, 1, 0], '65536'], [5, [0, 0, 0, 128], '-2147483648'],
+    [6, [0, 0, 192, 63], '1.5'], [7, [1], 'true'], [12, [0, 0, 0, 0, 0, 0, 248, 191], '-1.5'],
+  ] as const)('decodes scalar type %i at the tagged width', (type, payload, value) => {
+    const bytes = new Uint8Array(37 + payload.length);
+    const view = new DataView(bytes.buffer);
+    bytes.set([71, 71, 85, 70, 3]);
+    view.setBigUint64(16, 1n, true);
+    view.setBigUint64(24, 1n, true);
+    bytes[32] = 120;
+    view.setUint32(33, type, true);
+    bytes.set(payload, 37);
+    const parsed = parseGguf(bytes);
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.regions[1].fields?.at(-1)).toEqual({ key: 'Value', value, offset: 37, length: payload.length });
+  });
+
+  it('checks uint64 element and encoded-byte limits independently of file bounds', () => {
+    const bytes = clean();
+    const view = new DataView(bytes.buffer);
+    view.setBigUint64(471, 1n << 63n, true); // F16, rank one.
+    const parsed = parseGguf(bytes);
+    expect(parsed.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'STORAGE_SIZE_OVERFLOW', start: 479, end: 482 }),
+      expect.objectContaining({ code: 'TRUNCATED_TENSOR', start: 483, end: 490 }),
+    ]));
+    expect(parsed.diagnostics.some(d => d.code === 'DIMENSION_OVERFLOW')).toBe(false);
+    expect((parsed.data as GgufData).tensors.at(-1)?.size).toBe(1n << 64n);
+    view.setBigUint64(471, (1n << 63n) - 1n, true);
+    expect(parseGguf(bytes).diagnostics.map(d => d.code)).toEqual(['TRUNCATED_TENSOR']);
+  });
+
+  it('checks multiplication even when the encoding is unknown and offsets exceed JS integer precision', () => {
+    const bytes = forensic();
+    const view = new DataView(bytes.buffer);
+    view.setUint32(828, 999, true);
+    view.setBigUint64(832, (1n << 64n) - 32n, true);
+    const parsed = parseGguf(bytes);
+    expect(parsed.diagnostics.map(d => d.code)).toEqual(expect.arrayContaining([
+      'DIMENSION_OVERFLOW', 'UNKNOWN_ENCODING', 'TENSOR_OUT_OF_BOUNDS',
+    ]));
+    expect((parsed.data as GgufData).tensors.at(-1)?.payloadId).toBeUndefined();
+    expect(parsed.bloat.reduce((total, s) => total + s.bytes, 0)).toEqual(bytes.length);
+  });
+
+  it('reads actual Q4_K scale/minimum bits, Q8_0 signed weights and endian-aware binary16', () => {
+    const bytes = clean();
+    const q4 = new DataView(bytes.buffer, 512, 144);
+    const weights = decodeBlock('Q4_K', q4, true);
+    expect(readFloat16(q4, 0, true)).toBe(0.015625);
+    expect(weights).toHaveLength(256);
+    expect(weights[1]).toEqual({ index: 1, lane: 17, value: 0.0078125 });
+    expect(weights[33]).toEqual({ index: 33, lane: 17, value: -0.0078125 });
+    // The byte at lane 80 holds two weights with different six-bit scale/min pairs.
+    expect(weights[128]).toEqual({ index: 128, lane: 80, value: -0.15625 });
+    expect(weights[160]).toEqual({ index: 160, lane: 80, value: 0.90625 });
+    expect(decodeBlock('Q8_0', new DataView(bytes.buffer, 800, 34), true)[0]).toEqual({
+      index: 0, lane: 2, value: -0.5,
+    });
+    const bigEndian = new DataView(Uint8Array.of(0xc0, 0, 0, 1).buffer);
+    expect(decodeBlock('F16', bigEndian, false).map(w => w.value)).toEqual([-2, 2 ** -24]);
+    expect(decodeBlock('F16', new DataView(bytes.buffer, 864, 1), true)).toEqual([]);
   });
 
   it.each(ggufSamples)('preserves region and diagnostic bounds for every prefix of $fileName', sample => {
@@ -182,6 +298,35 @@ describe('GGUF LLM Weights', () => {
     expect(parseGguf(bytes).diagnostics).toEqual([
       expect.objectContaining({ code: 'INVALID_BOOL', start: 276, end: 276 }),
     ]);
+  });
+
+  it('links a template indicator to its exact metadata bytes in both directions', () => {
+    const bytes = forensic();
+    const onSelect = vi.fn();
+    const props = { bytes, parsed: parseGguf(bytes), onSelect };
+    const { getByRole, rerender } = render(createElement(format.Lens, {
+      ...props, selection: { regionId: 'header', activeBytes: [], hoverByte: null },
+    }));
+    const finding = getByRole('button', { name: /Literal __globals__/ });
+    fireEvent.click(finding);
+    expect(onSelect).toHaveBeenLastCalledWith({ regionId: 'kv-6', activeBytes: [568] });
+    rerender(createElement(format.Lens, {
+      ...props, selection: { regionId: 'kv-6', activeBytes: [571], hoverByte: null },
+    }));
+    expect(finding.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('plots both nibbles of the final available byte in a truncated Q4_K block', () => {
+    const bytes = clean().subarray(0, 529);
+    const onSelect = vi.fn();
+    const { getByRole, getByText } = render(createElement(format.Lens, {
+      bytes, parsed: parseGguf(bytes), selection: { regionId: null, activeBytes: [528], hoverByte: null }, onSelect,
+    }));
+    expect(getByText(/2 decoded weights/)).toBeTruthy();
+    fireEvent.click(getByText('w[32] = -0.0078125 · 0x0210'));
+    expect(onSelect).toHaveBeenLastCalledWith({ regionId: 'tensor-0-data', activeBytes: [528] });
+    fireEvent.keyDown(getByRole('group', { name: /decoded weights/ }), { key: 'ArrowLeft' });
+    expect(onSelect).toHaveBeenLastCalledWith({ regionId: 'tensor-0-data', activeBytes: [527] });
   });
 
   it('synchronizes the lens with a selected weight byte and sends exact offsets back to the workbench', () => {

@@ -1,34 +1,27 @@
 import type { BloatSlice, ByteRegion, DecodedField, FormatDiagnostic, ParsedFile } from '../../core/types';
 
-const valueTypes = [
-  'UINT8', 'INT8', 'UINT16', 'INT16', 'UINT32', 'INT32', 'FLOAT32',
-  'BOOL', 'STRING', 'ARRAY', 'UINT64', 'INT64', 'FLOAT64',
-];
-const widths = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8];
+// GGUF metadata type codes index this table of wire names, widths and readers.
+const kvTypes = [
+  ['UINT8', 1, 'getUint8'], ['INT8', 1, 'getInt8'], ['UINT16', 2, 'getUint16'], ['INT16', 2, 'getInt16'],
+  ['UINT32', 4, 'getUint32'], ['INT32', 4, 'getInt32'], ['FLOAT32', 4, 'getFloat32'], ['BOOL', 1, 'getUint8'],
+  ['STRING', 0, null], ['ARRAY', 0, null], ['UINT64', 8, 'getBigUint64'], ['INT64', 8, 'getBigInt64'],
+  ['FLOAT64', 8, 'getFloat64'],
+] as const;
 const decoder = new TextDecoder();
+const uint64Max = (1n << 64n) - 1n;
+const templateIndicators = ['__subclasses__', '__globals__', '__builtins__', 'popen', 'Popen', 'os.system'];
 
 // GGML storage is measured in complete blocks along the first (contiguous) dimension.
 const encodings: Record<number, [name: string, elements: number, bytes: number]> = {
-  0: ['F32', 1, 4],
-  1: ['F16', 1, 2],
-  2: ['Q4_0', 32, 18],
-  3: ['Q4_1', 32, 20],
-  6: ['Q5_0', 32, 22],
-  7: ['Q5_1', 32, 24],
-  8: ['Q8_0', 32, 34],
-  9: ['Q8_1', 32, 36],
-  10: ['Q2_K', 256, 84],
-  11: ['Q3_K', 256, 110],
-  12: ['Q4_K', 256, 144],
-  13: ['Q5_K', 256, 176],
-  14: ['Q6_K', 256, 210],
-  15: ['Q8_K', 256, 292],
-  24: ['I8', 1, 1],
-  25: ['I16', 1, 2],
-  26: ['I32', 1, 4],
-  27: ['I64', 1, 8],
-  28: ['F64', 1, 8],
-  30: ['BF16', 1, 2],
+  0: ['F32', 1, 4],      1: ['F16', 1, 2],
+  2: ['Q4_0', 32, 18],   3: ['Q4_1', 32, 20],
+  6: ['Q5_0', 32, 22],   7: ['Q5_1', 32, 24],
+  8: ['Q8_0', 32, 34],   9: ['Q8_1', 32, 36],
+  10: ['Q2_K', 256, 84], 11: ['Q3_K', 256, 110],
+  12: ['Q4_K', 256, 144], 13: ['Q5_K', 256, 176],
+  14: ['Q6_K', 256, 210], 15: ['Q8_K', 256, 292],
+  24: ['I8', 1, 1], 25: ['I16', 1, 2], 26: ['I32', 1, 4], 27: ['I64', 1, 8],
+  28: ['F64', 1, 8], 30: ['BF16', 1, 2],
 };
 
 interface Metadata {
@@ -56,6 +49,49 @@ export interface GgufData {
   dataStart?: number;
   metadata: Metadata[];
   tensors: Tensor[];
+}
+
+export function readFloat16(view: DataView, offset: number, little: boolean) {
+  const bits = view.getUint16(offset, little);
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exponent = (bits >> 10) & 31;
+  const fraction = bits & 1023;
+  if (exponent === 31) return fraction ? NaN : sign * Infinity;
+  if (exponent === 0) return sign * fraction * 2 ** -24;
+  return sign * (1 + fraction / 1024) * 2 ** (exponent - 15);
+}
+
+// Each decoded sample keeps its physical byte lane. A Q4_K byte contributes
+// one low and one high nibble to groups 32 logical weights apart.
+export function decodeBlock(type: string, view: DataView, little: boolean) {
+  const weights: { index: number; lane: number; value: number }[] = [];
+  if (view.byteLength < 2) return weights;
+  if (type === 'F16') {
+    for (let lane = 0; lane + 1 < view.byteLength; lane += 2) {
+      weights.push({ index: lane / 2, lane, value: readFloat16(view, lane, little) });
+    }
+    return weights;
+  }
+  const d = readFloat16(view, 0, little);
+  if (type === 'Q8_0') {
+    for (let lane = 2; lane < view.byteLength; lane++) {
+      weights.push({ index: lane - 2, lane, value: d * view.getInt8(lane) });
+    }
+  } else if (type === 'Q4_K' && view.byteLength > 16) {
+    const dmin = readFloat16(view, 2, little);
+    const scales = (i: number) => view.getUint8(4 + i);
+    for (let group = 0; group < 8; group++) {
+      const sc = group < 4 ? scales(group) & 63 : (scales(group + 4) & 15) | ((scales(group - 4) >> 6) << 4);
+      const min = group < 4 ? scales(group + 4) & 63 : (scales(group + 4) >> 4) | ((scales(group) >> 6) << 4);
+      for (let i = 0; i < 32; i++) {
+        const lane = 16 + 32 * Math.floor(group / 2) + i;
+        if (lane >= view.byteLength) break;
+        const quant = (view.getUint8(lane) >> (4 * (group % 2))) & 15;
+        weights.push({ index: group * 32 + i, lane, value: d * sc * quant - dmin * min });
+      }
+    }
+  }
+  return weights;
 }
 
 export function detectGguf(bytes: Uint8Array, _fileName?: string): boolean {
@@ -114,7 +150,7 @@ class Reader {
 
   type(): number {
     const type = this.u32();
-    if (type >= valueTypes.length) {
+    if (type >= kvTypes.length) {
       throw new ParseIssue('UNKNOWN_KV_TYPE', `Unknown metadata type ${type}. Its width is unspecified.`, this.pos - 4, 4);
     }
     return type;
@@ -122,57 +158,42 @@ class Reader {
 
   value(type: number, depth = 0, preview = true): string {
     if (type === 8) return this.string(preview ? 160 : 0);
-    if (type === 9) {
+    const [, width, get] = kvTypes[type];
+    if (!get) {
       if (depth >= 8) {
         throw new ParseIssue('ARRAY_DEPTH_LIMIT', 'Array nesting exceeds the inspection limit of eight levels.', this.pos - 4, 4);
       }
       const itemType = this.type();
+      const [label, itemWidth] = kvTypes[itemType];
       const count = this.count();
-      // Numeric arrays can be skipped in one step. Strings and nested arrays
-      // each carry their own length, so limit the work spent walking them.
-      if (!widths[itemType]) {
-        if (count > this.variableItemsLeft) {
-          throw new ParseIssue('ARRAY_ITEM_LIMIT', 'Variable-length arrays exceed the inspection budget of two million items.', this.pos - 8, 8);
-        }
-        this.variableItemsLeft -= count;
+      // Fixed-width tails skip in one read. Variable-width tails still need framing.
+      if (!itemWidth) this.variableItemsLeft -= count;
+      if (this.variableItemsLeft < 0) {
+        throw new ParseIssue('ARRAY_ITEM_LIMIT', 'Variable-length arrays exceed the inspection budget of two million items.', this.pos - 8, 8);
       }
       const shown = preview ? Math.min(count, 4) : 0;
+      const walked = itemWidth ? shown : count;
       const items: string[] = [];
-      for (let i = 0; i < shown; i++) items.push(this.value(itemType, depth + 1));
-      if (widths[itemType]) {
-        const start = this.take((count - shown) * widths[itemType]);
-        if (itemType === 7) {
-          const bad = this.bytes.subarray(start, this.pos).findIndex(byte => byte > 1);
-          if (bad >= 0) throw new ParseIssue('INVALID_BOOL', 'Expected a boolean byte of zero or one.', start + bad);
-        }
-      } else {
-        for (let i = shown; i < count; i++) this.value(itemType, depth + 1, false);
+      for (let i = 0; i < walked; i++) {
+        const item = this.value(itemType, depth + 1, i < shown);
+        if (i < shown) items.push(item);
+      }
+      const tail = this.take((count - walked) * itemWidth);
+      if (itemType === 7) {
+        const bad = this.bytes.subarray(tail, this.pos).findIndex(byte => byte > 1);
+        if (bad >= 0) throw new ParseIssue('INVALID_BOOL', 'Expected a boolean byte of zero or one.', tail + bad);
       }
       if (!preview) return '';
       if (shown < count) items.push('…');
-      const shape = `${valueTypes[itemType]}[${count}]`;
+      const shape = `${label}[${count}]`;
       return items.length ? `${shape} · ${items.join(', ')}` : shape;
     }
 
-    const start = this.take(widths[type]);
-    const v = this.view;
-    switch (type) {
-      case 0: return String(v.getUint8(start));
-      case 1: return String(v.getInt8(start));
-      case 2: return String(v.getUint16(start, this.little));
-      case 3: return String(v.getInt16(start, this.little));
-      case 4: return String(v.getUint32(start, this.little));
-      case 5: return String(v.getInt32(start, this.little));
-      case 6: return String(v.getFloat32(start, this.little));
-      case 7: {
-        const flag = v.getUint8(start);
-        if (flag > 1) throw new ParseIssue('INVALID_BOOL', `Invalid boolean byte ${flag}.`, start);
-        return String(flag === 1);
-      }
-      case 10: return String(v.getBigUint64(start, this.little));
-      case 11: return String(v.getBigInt64(start, this.little));
-      default: return String(v.getFloat64(start, this.little));
-    }
+    const start = this.take(width);
+    const value = this.view[get](start, this.little);
+    if (type !== 7) return String(value);
+    if (value !== 0 && value !== 1) throw new ParseIssue('INVALID_BOOL', `Invalid boolean byte ${value}.`, start);
+    return String(value === 1);
   }
 }
 
@@ -182,24 +203,56 @@ function field(key: string, value: string | number | bigint, offset: number, len
 
 type Report = (code: string, message: string, start: number, length: number, severity?: FormatDiagnostic['severity']) => void;
 
-function readMetadata(reader: Reader, data: GgufData, regions: ByteRegion[]) {
+// Match ASCII identifier boundaries on the wire so UTF-8 and preview truncation
+// cannot shift evidence offsets. Keep the first occurrence of each indicator.
+function scanTemplate(bytes: Uint8Array, start: number, report: Report) {
+  function identifier(byte: number) {
+    return byte === 95 || (byte >= 48 && byte <= 57) ||
+      (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+  }
+  for (const token of templateIndicators) {
+    const first = token.charCodeAt(0);
+    for (let i = bytes.indexOf(first); i >= 0; i = bytes.indexOf(first, i + 1)) {
+      if (identifier(bytes[i - 1]) || identifier(bytes[i + token.length])) continue;
+      let j = 1;
+      while (j < token.length && bytes[i + j] === token.charCodeAt(j)) j++;
+      if (j !== token.length) continue;
+      report('CHAT_TEMPLATE_SSTI', `Literal ${token} in tokenizer.chat_template warrants review for CVE-2024-34359.`,
+        start + i, token.length, 'warning');
+      break;
+    }
+  }
+}
+
+function readMetadata(reader: Reader, data: GgufData, regions: ByteRegion[], report: Report) {
   const start = reader.pos;
   const key = reader.string(512);
   const typeStart = reader.pos;
   const type = reader.type();
   const valueStart = reader.pos;
   const value = reader.value(type);
-  const entry = { id: `kv-${data.metadata.length}`, key, type: valueTypes[type], value };
+  const entry = { id: `kv-${data.metadata.length}`, key, type: kvTypes[type][0], value };
   data.metadata.push(entry);
+  const fields = [
+    field('Key length', typeStart - start - 8, start, 8),
+    field('Key', key, start, typeStart - start),
+    field('Value type', entry.type, typeStart, 4),
+  ];
+  if (type === 9) {
+    fields.push(field('Element type', kvTypes[reader.view.getUint32(valueStart, reader.little)][0], valueStart, 4));
+    fields.push(field('Array length', reader.view.getBigUint64(valueStart + 4, reader.little), valueStart + 4, 8));
+  } else if (type === 8) {
+    fields.push(field('String byte length', reader.pos - valueStart - 8, valueStart, 8));
+  }
+  fields.push(field('Value', value, valueStart, reader.pos - valueStart));
   regions.push({
     id: entry.id, name: key, category: 'metadata', colorIndex: 2, start, end: reader.pos - 1,
-    summary: `${entry.type} · ${value}`,
-    fields: [
-      field('Key', key, start, typeStart - start),
-      field('Value type', entry.type, typeStart, 4),
-      field('Value', value, valueStart, reader.pos - valueStart),
-    ],
+    summary: `${entry.type} · ${value}`, fields,
   });
+  if (key === 'tokenizer.chat_template') {
+    if (type === 8) scanTemplate(reader.bytes.subarray(valueStart + 8, reader.pos), valueStart + 8, report);
+    else report('CHAT_TEMPLATE_TYPE', 'Expected a STRING chat template.', typeStart, 4, 'warning');
+  }
   if (key === 'general.alignment') {
     const alignment = Number(value);
     if (type !== 4 || alignment === 0 || alignment % 8 !== 0) {
@@ -217,7 +270,20 @@ function readTensor(reader: Reader, data: GgufData, regions: ByteRegion[], repor
   if (rank < 1 || rank > 4) {
     throw new ParseIssue('INVALID_RANK', `${name} has ${rank} dimensions. GGML supports one to four.`, rankStart, 4);
   }
-  const dimensions = Array.from({ length: rank }, () => reader.u64());
+  let elements = 1n;
+  const dimensions: bigint[] = [];
+  const axes: DecodedField[] = [];
+  for (let axis = 0; axis < rank; axis++) {
+    const at = reader.pos;
+    const dimension = reader.u64();
+    const product = elements * dimension;
+    if (elements <= uint64Max && product > uint64Max) {
+      report('DIMENSION_OVERFLOW', `Axis ${axis} makes the element count of ${name} exceed uint64.`, at, 8);
+    }
+    elements = product;
+    dimensions.push(dimension);
+    axes.push(field(`Dimension ${axis}`, dimension, at, 8));
+  }
   const typeStart = reader.pos;
   const typeCode = reader.u32();
   const encoding = encodings[typeCode];
@@ -231,18 +297,19 @@ function readTensor(reader: Reader, data: GgufData, regions: ByteRegion[], repor
   } else if (dimensions.includes(0n) || dimensions[0] % BigInt(encoding[1]) !== 0n) {
     report('INVALID_SHAPE', `${name} needs positive dimensions and whole ${encoding[1]}-element blocks per row.`, rankStart + 4, rank * 8);
   } else {
-    const elements = dimensions.reduce((a, b) => a * b, 1n);
     tensor.size = elements / BigInt(encoding[1]) * BigInt(encoding[2]);
+    if (elements <= uint64Max && tensor.size > uint64Max) {
+      report('STORAGE_SIZE_OVERFLOW', `${name} requires more than UINT64_MAX encoded bytes.`, typeStart, 4);
+    }
   }
 
-  const shape = dimensions.join(' × ');
   regions.push({
     id, name, start, end: reader.pos - 1, category: 'index', colorIndex: 3,
-    summary: `${type} · ${shape} · offset +${offset} from tensor data`,
+    summary: `${type} · ${dimensions.join(' × ')} · offset +${offset} from tensor data`,
     fields: [
       field('Tensor name', name, start, rankStart - start),
       field('Rank', rank, rankStart, 4),
-      field('Dimensions', shape, rankStart + 4, rank * 8),
+      ...axes,
       field('GGML type', `${type} (${typeCode})`, typeStart, 4),
       field('Relative offset', offset, offsetField, 8),
     ],
@@ -356,11 +423,9 @@ export function parseGguf(bytes: Uint8Array): ParsedFile {
       id: 'header', name: 'GGUF header', category: 'header', colorIndex: 1, start: 0,
       end: Math.min(23, bytes.length - 1), summary: 'Format version and table counts.', fields,
     });
-    let version = reader.u32();
-    if (reader.view.getUint32(4, false) === 3) {
-      data.littleEndian = reader.little = false;
-      version = 3;
-    }
+    const versionOffset = reader.take(4);
+    data.littleEndian = reader.little = reader.view.getUint32(versionOffset, false) !== 3;
+    const version = reader.view.getUint32(versionOffset, reader.little);
     data.version = version;
     fields.push(field('Version', version, 4, 4));
     if (version !== 2 && version !== 3) {
@@ -375,7 +440,7 @@ export function parseGguf(bytes: Uint8Array): ParsedFile {
       const offset = kvCount > 65536 ? 16 : 8;
       throw new ParseIssue('TABLE_LIMIT', 'Table exceeds the inspection limit of 65,536 entries.', offset, 8);
     }
-    for (let i = 0; i < kvCount; i++) readMetadata(reader, data, regions);
+    for (let i = 0; i < kvCount; i++) readMetadata(reader, data, regions, report);
     for (let i = 0; i < tensorCount; i++) readTensor(reader, data, regions, report);
     mapStorage(bytes, reader.pos, data, regions, report);
   } catch (error) {

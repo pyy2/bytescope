@@ -4,10 +4,11 @@ class FixtureWriter {
   readonly bytes: number[] = [];
   readonly encoder = new TextEncoder();
 
-  uint(value: number, width: number) {
+  uint(value: number | bigint, width: number) {
+    let remaining = BigInt(value);
     for (let i = 0; i < width; i++) {
-      this.bytes.push(value % 256);
-      value = Math.floor(value / 256);
+      this.bytes.push(Number(remaining & 255n));
+      remaining >>= 8n;
     }
   }
 
@@ -22,7 +23,7 @@ class FixtureWriter {
     this.uint(type, 4);
   }
 
-  tensor(name: string, dimensions: number[], type: number, offset: number) {
+  tensor(name: string, dimensions: (number | bigint)[], type: number, offset: number) {
     this.string(name);
     this.uint(dimensions.length, 4);
     for (const size of dimensions) this.uint(size, 8);
@@ -35,8 +36,8 @@ function buildShard(forensic: boolean): Uint8Array {
   const writer = new FixtureWriter();
   writer.bytes.push(0x47, 0x47, 0x55, 0x46);
   writer.uint(forensic ? 2 : 3, 4);
-  writer.uint(3, 8);
-  writer.uint(6, 8);
+  writer.uint(forensic ? 4 : 3, 8);
+  writer.uint(forensic ? 7 : 6, 8);
   writer.key('general.architecture', 8);
   writer.string('llama');
   writer.key('llama.context_length', 4);
@@ -51,12 +52,18 @@ function buildShard(forensic: boolean): Uint8Array {
   writer.uint(8, 4);
   writer.uint(4, 8);
   for (const token of ['<unk>', '<s>', '</s>', '▁byte']) writer.string(token);
+  if (forensic) {
+    writer.key('tokenizer.chat_template', 8);
+    // Literal audit markers in a Jinja comment exercise the static scanner.
+    writer.string('{{ bos_token }}\n{# ' + '模型 '.repeat(24) + '__subclasses__ __globals__ __builtins__ popen os.system #}');
+  }
 
   const q8Offset = forensic ? 544 : 288;
   const f16Offset = q8Offset + 64;
   writer.tensor('blk.0.attn_q.weight', [256, 2], 12, 0);
   writer.tensor('blk.0.attn_k.weight', [32, 1], 8, q8Offset);
   writer.tensor('output_norm.weight', [32], 1, f16Offset);
+  if (forensic) writer.tensor('blk.0.ffn_gate.weight', [1n << 63n, 2], 1, 4096);
 
   const base = Math.ceil(writer.bytes.length / 32) * 32;
   const result = new Uint8Array(base + f16Offset + 64 + (forensic ? 96 : 0));
@@ -88,8 +95,8 @@ export const ggufSamples: SampleFixture[] = [
     build: () => buildShard(false),
   },
   {
-    id: 'gapped-export', name: 'Gapped weight export', fileName: 'gapped-export.gguf',
-    description: 'A v2 export with a 256-byte hole between projections, a dirty padding byte, and a stale footer.',
+    id: 'gapped-export', name: 'Chat template and tensor overflow', fileName: 'gapped-export.gguf',
+    description: 'A v2 forensic shard with literal Jinja indicators, a 64-bit shape overflow, an out-of-file tensor, and stale weight data.',
     build: () => buildShard(true),
   },
 ];

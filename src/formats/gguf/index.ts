@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'gguf',
   name: 'GGUF LLM Weights',
   extensions: ['gguf'],
-  tagline: 'Model metadata, quantized tensor blocks, and aligned weight storage',
+  tagline: 'Inspect quantized weight blocks, chat templates, and tensor storage bounds',
   detect: detectGguf,
   parse: parseGguf,
   Lens: GgufLens,
