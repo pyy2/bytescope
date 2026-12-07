@@ -7,7 +7,7 @@ export const format: FormatPlugin = {
   id: 'safetensors',
   name: 'SafeTensors Model',
   extensions: ['safetensors'],
-  tagline: 'Trace tensor declarations to their bytes and inspect buffer coverage.',
+  tagline: 'Map tensor storage, decode weights, and audit model metadata and unclaimed bytes.',
   detect: detectSafeTensors,
   parse: parseSafeTensors,
   Lens: SafeTensorsLens,
