@@ -5,3 +5,17 @@ dist/
 coverage/
 .DS_Store
 *.log
+
+# Secrets & private keys
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+auth.json
+*credentials*
+*.secret*
