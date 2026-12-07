@@ -1,4 +1,4 @@
-import type { ByteRegion, ColorIndex, FormatDiagnostic, ParsedFile } from '../../core/types';
+import type { ByteRegion, DecodedField, FormatDiagnostic, ParsedFile } from '../../core/types';
 
 const MAX_HEADER_SIZE = 100_000_000n;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -14,14 +14,16 @@ for (const [bits, names] of [
   for (const name of names) dtypeBits.set(name, bits);
 }
 
-interface Span {
-  start: number;
-  end: number; // inclusive file offsets
-}
+type Span = Pick<ByteRegion, 'start' | 'end'>;
 
 interface Member extends Span {
   key: string;
   valueStart: number;
+}
+
+function sourceField(bytes: Uint8Array, { key, valueStart, end }: Member) {
+  const value = utf8.decode(bytes.subarray(valueStart, end + 1));
+  return { key, value, offset: valueStart, length: end - valueStart + 1 };
 }
 
 export interface Tensor {
@@ -29,6 +31,7 @@ export interface Tensor {
   dtype: string | null;
   shape: number[] | null;
   offsets: [number, number] | null; // half-open, relative to the data buffer
+  hasOffsetPair: boolean;
   descriptor: ByteRegion;
 }
 
@@ -52,16 +55,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasAutoMap(value: unknown) {
+  // Transformers configs are sometimes serialized into a metadata string.
+  if (typeof value === 'string' && value.trimStart().startsWith('{')) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return false;
+    }
+  }
+  const pending = [value];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!isRecord(node) && !Array.isArray(node)) continue;
+    if (Object.hasOwn(node, 'auto_map')) return true;
+    for (const child of Object.values(node)) {
+      if (child !== null && typeof child === 'object') pending.push(child);
+    }
+  }
+  return false;
+}
+
 function unsignedArray(bytes: Uint8Array, field: Member | undefined, value: unknown): value is number[] {
   if (!field || !Array.isArray(value) || !value.every(n => Number.isSafeInteger(n) && n >= 0)) {
     return false;
   }
   // JSON.parse can round fractional or exponent-form literals to integers.
-  for (let i = field.valueStart; i <= field.end; i++) {
-    const b = bytes[i];
-    if (b === 45 || b === 46 || b === 69 || b === 101) return false;
-  }
-  return true;
+  const tokens = bytes.subarray(field.valueStart, field.end + 1);
+  return !tokens.some(b => b === 45 || b === 46 || b === 69 || b === 101);
 }
 
 function skipSpace(bytes: Uint8Array, i: number) {
@@ -106,8 +127,75 @@ function* members(bytes: Uint8Array, objectStart: number): Generator<Member> {
   }
 }
 
-function report(list: FormatDiagnostic[], code: string, message: string, range?: Span) {
-  list.push({ severity: 'error', code, message, start: range?.start, end: range?.end });
+function report(list: FormatDiagnostic[], code: string, message: string, range?: Span, severity: FormatDiagnostic['severity'] = 'error') {
+  list.push({ severity, code, message, start: range?.start, end: range?.end });
+}
+
+// Keep integer previews lossless and use explicit endianness even for unaligned tensors.
+function sampleValue(view: DataView, at: number, dtype: string) {
+  switch (dtype) {
+    case 'BOOL': return Boolean(view.getUint8(at));
+    case 'U8': return view.getUint8(at);
+    case 'I8': return view.getInt8(at);
+    case 'U16': return view.getUint16(at, true);
+    case 'I16': return view.getInt16(at, true);
+    case 'U32': return view.getUint32(at, true);
+    case 'I32': return view.getInt32(at, true);
+    case 'U64': return view.getBigUint64(at, true);
+    case 'I64': return view.getBigInt64(at, true);
+    case 'F32': return view.getFloat32(at, true);
+    case 'F64': return view.getFloat64(at, true);
+    case 'C64': return `(${view.getFloat32(at, true)}, ${view.getFloat32(at + 4, true)}i)`;
+    case 'BF16':
+    case 'F16': {
+      const word = view.getUint16(at, true);
+      const fractionBits = dtype === 'F16' ? 10 : 7;
+      const bias = dtype === 'F16' ? 15 : 127;
+      const exponent = (word & 0x7fff) >> fractionBits;
+      const fraction = (word % 2 ** fractionBits) / 2 ** fractionBits;
+      const sign = word & 0x8000 ? -1 : 1;
+      if (exponent === 2 * bias + 1) return fraction ? NaN : sign * Infinity;
+      return sign * (exponent ? 1 + fraction : fraction) * 2 ** ((exponent || 1) - bias);
+    }
+  }
+}
+
+function preview(view: DataView, span: Span, tensor: Tensor, origin: number): DecodedField[] {
+  const dtype = tensor.dtype ?? '';
+  const width = (dtypeBits.get(dtype) ?? 0) / 8;
+  const fields: DecodedField[] = [];
+  if (!width || !Number.isInteger(width)) return fields;
+  // A coverage run can start midway through an element after an overlap.
+  let index = Math.ceil((span.start - origin) / width);
+  for (let at = origin + index * width; at + width - 1 <= span.end && fields.length < 8; at += width) {
+    const value = sampleValue(view, at, dtype);
+    if (value === undefined) break;
+    fields.push({ key: `[${index++}]`, value: Object.is(value, -0) ? '-0' : String(value), offset: at, length: width });
+  }
+  return fields;
+}
+
+const holeMarkers = [
+  ['ELF', [0x7f, 0x45, 0x4c, 0x46]], ['DOS/PE (MZ)', [0x4d, 0x5a]],
+  ['Mach-O 64 LE', [0xcf, 0xfa, 0xed, 0xfe]], ['WebAssembly', [0, 0x61, 0x73, 0x6d]],
+  ...[2, 3, 4, 5].map(version => [`pickle protocol ${version}`, [0x80, version]] as const),
+] as const;
+
+function inspectHole(bytes: Uint8Array, span: Span, diagnostics: FormatDiagnostic[]) {
+  const hole = bytes.subarray(span.start, span.end + 1);
+  // Report the first occurrence of each marker in each hole. A prefix alone is heuristic.
+  for (const [label, marker] of holeMarkers) {
+    // Anchor on the last byte to skip zero padding efficiently for WebAssembly.
+    const anchor = marker[marker.length - 1];
+    for (let end = hole.indexOf(anchor, marker.length - 1); end >= 0; end = hole.indexOf(anchor, end + 1)) {
+      const i = end + 1 - marker.length;
+      if (!marker.every((b, j) => hole[i + j] === b)) continue;
+      const start = span.start + i;
+      report(diagnostics, 'EMBEDDED_SIGNATURE', `${label} signature in unclaimed data.`,
+        { start, end: start + marker.length - 1 }, 'warning');
+      break;
+    }
+  }
 }
 
 function sizeMatches(shape: number[], bits: number, byteCount: number) {
@@ -123,14 +211,9 @@ function sizeMatches(shape: number[], bits: number, byteCount: number) {
   return empty ? byteCount === 0 : product === expected;
 }
 
-function readTensor(
-  bytes: Uint8Array,
-  value: unknown,
-  member: Member,
-  descriptor: ByteRegion,
-  diagnostics: FormatDiagnostic[],
-): Tensor {
-  const tensor: Tensor = { name: member.key, dtype: null, shape: null, offsets: null, descriptor };
+function readTensor(bytes: Uint8Array, member: Member, value: unknown, descriptor: ByteRegion,
+  length: number, diagnostics: FormatDiagnostic[]): Tensor {
+  const tensor: Tensor = { name: member.key, dtype: null, shape: null, offsets: null, hasOffsetPair: false, descriptor };
   if (!isRecord(value)) {
     report(diagnostics, 'INVALID_DESCRIPTOR', `${tensor.name} needs a tensor descriptor object.`, member);
     return tensor;
@@ -156,8 +239,14 @@ function readTensor(
 
   const pair = value.data_offsets;
   const offsetField = fields.get('data_offsets') ?? member;
-  if (unsignedArray(bytes, fields.get('data_offsets'), pair) && pair.length === 2 && pair[0] <= pair[1]) {
+  const pairPresent = unsignedArray(bytes, fields.get('data_offsets'), pair) && pair.length === 2;
+  tensor.hasOffsetPair = pairPresent;
+  if (pairPresent && pair[0] <= pair[1]) {
     tensor.offsets = [pair[0], pair[1]];
+    if (pair[1] > length) {
+      report(diagnostics, 'OUT_OF_BOUNDS', `${tensor.name} declares [${pair.join(', ')}) in a ${length}-byte buffer.`,
+        { start: offsetField.valueStart, end: offsetField.end });
+    }
     if (bits && tensor.shape && !sizeMatches(tensor.shape, bits, pair[1] - pair[0])) {
       report(diagnostics, 'SIZE_MISMATCH', `${tensor.name}'s shape and dtype do not fit its ${pair[1] - pair[0]} declared bytes.`, offsetField);
     }
@@ -167,29 +256,18 @@ function readTensor(
 
   descriptor.fields = ['dtype', 'shape', 'data_offsets'].flatMap(key => {
     const field = fields.get(key);
-    if (!field) return [];
-    return [{
-      key,
-      value: utf8.decode(bytes.subarray(field.valueStart, field.end + 1)),
-      offset: field.valueStart,
-      length: field.end - field.valueStart + 1,
-    }];
+    return field ? [sourceField(bytes, field)] : [];
   });
   return tensor;
 }
 
-function auditBuffer(data: ModelData, base: number, length: number, diagnostics: FormatDiagnostic[]) {
+function auditBuffer(bytes: Uint8Array, data: ModelData, base: number, diagnostics: FormatDiagnostic[]) {
+  const length = bytes.length - base;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const events: { at: number; tensor: Tensor; opening: boolean }[] = [];
   for (const tensor of data.tensors) {
     if (!tensor.offsets) continue;
     const [start, end] = tensor.offsets;
-    if (end > length) {
-      const field = tensor.descriptor.fields?.find(f => f.key === 'data_offsets');
-      const span = field?.offset !== undefined && field.length
-        ? { start: field.offset, end: field.offset + field.length - 1 }
-        : tensor.descriptor;
-      report(diagnostics, 'OUT_OF_BOUNDS', `${tensor.name} declares [${start}, ${end}) in a ${length}-byte buffer.`, span);
-    }
     if (start < end && start < length) {
       events.push({ at: start, tensor, opening: true }, { at: Math.min(end, length), tensor, opening: false });
     }
@@ -204,34 +282,23 @@ function auditBuffer(data: ModelData, base: number, length: number, diagnostics:
     const owner = kind === 'single' ? owners.values().next().value : undefined;
     const span = { start: base + cursor, end: base + end - 1 };
     const size = end - cursor;
-    let name = owner?.name ?? '';
-    let summary = `${name} occupies buffer bytes [${cursor}, ${end}).`;
-    let color: ColorIndex = owner?.descriptor.colorIndex ?? 1;
+    const range = `buffer bytes [${cursor}, ${end}).`;
+    const name = owner?.name ?? (kind === 'hole' ? 'Unclaimed bytes' : 'Overlapping tensors');
+    const summary = owner ? `${name} occupies ${range}` : `${owners.size} tensors claim ${range}`;
+    const region: ByteRegion = {
+      ...span, id: `buffer-${cursor}`, name, summary,
+      category: kind === 'hole' ? 'padding' : 'payload',
+      colorIndex: owner?.descriptor.colorIndex ?? (kind === 'hole' ? 8 : 5),
+      fields: owner?.offsets ? preview(view, span, owner, base + owner.offsets[0]) : undefined,
+    };
     if (kind === 'hole') {
-      name = 'Unclaimed bytes';
-      summary = `No tensor claims buffer bytes [${cursor}, ${end}).`;
-      color = 8;
       data.holeBytes += size;
       report(diagnostics, 'BUFFER_HOLE', summary, span);
-    } else {
-      data.coveredBytes += size;
-      if (kind === 'overlap') {
-        name = 'Overlapping tensors';
-        summary = `${owners.size} tensors claim buffer bytes [${cursor}, ${end}).`;
-        color = 5;
-        data.sharedBytes += size;
-        report(diagnostics, 'BUFFER_OVERLAP', summary, span);
-      }
+      inspectHole(bytes, span, diagnostics);
+    } else if (kind === 'overlap') {
+      data.sharedBytes += size;
+      report(diagnostics, 'BUFFER_OVERLAP', summary, span);
     }
-    const region: ByteRegion = {
-      ...span,
-      id: `buffer-${cursor}`,
-      name,
-      summary,
-      category: kind === 'hole' ? 'padding' : 'payload',
-      colorIndex: color,
-      fields: kind === 'single' ? owner?.descriptor.fields : undefined,
-    };
     data.coverage.push({ kind, region, claims: owners.size });
     cursor = end;
   }
@@ -241,6 +308,7 @@ function auditBuffer(data: ModelData, base: number, length: number, diagnostics:
     else owners.delete(event.tensor);
   }
   addRun(length);
+  data.coveredBytes = length - data.holeBytes;
 
   // Empty tensors may share a boundary but cannot sit inside another tensor.
   const boundaries = new Set(data.coverage.map(run => run.region.start - base));
@@ -270,6 +338,11 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
       colorIndex: region.colorIndex, regionId: region.id,
     });
   }
+  function stop(code: string, message: string, span?: Span) {
+    report(result.diagnostics, code, message, span);
+    result.summary = message;
+    return result;
+  }
 
   const prefix: ByteRegion = {
     id: 'length', name: 'Header length', start: 0, end: Math.min(7, bytes.length - 1),
@@ -277,17 +350,16 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
   };
   if (bytes.length) add(prefix);
   if (bytes.length < 8) {
-    report(result.diagnostics, 'TRUNCATED_LENGTH', 'The header length requires eight bytes.', bytes.length ? prefix : undefined);
-    return result;
+    return stop('TRUNCATED_LENGTH', 'The header length requires eight bytes.', bytes.length ? prefix : undefined);
   }
 
   const size = new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true);
   data.headerSize = String(size);
   prefix.fields = [{ key: 'header_size', value: String(size), offset: 0, length: 8 }];
-  if (size < 2n || size > MAX_HEADER_SIZE) {
-    report(result.diagnostics, 'INVALID_HEADER_SIZE', `Declared JSON length ${size} is outside the supported range of 2–100,000,000 bytes.`, prefix);
-    return result;
+  if (size > MAX_HEADER_SIZE) {
+    return stop('HEADER_TOO_LARGE', `The declared ${size}-byte header exceeds the 100,000,000-byte limit.`, prefix);
   }
+  if (size < 2n) return stop('INVALID_HEADER_SIZE', 'A JSON object needs at least two bytes.', prefix);
 
   const base = 8 + Number(size);
   const header: ByteRegion = {
@@ -297,36 +369,30 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
   };
   if (bytes.length > 8) add(header);
   if (base > bytes.length) {
-    report(result.diagnostics, 'TRUNCATED_HEADER', `The header declares ${size} bytes. Only ${bytes.length - 8} are available.`, prefix);
-    return result;
+    return stop('TRUNCATED_HEADER', `The header declares ${size} bytes. Only ${bytes.length - 8} are available.`, prefix);
   }
-  result.summary = 'Invalid SafeTensors header.';
   if (bytes[8] !== 123) {
-    report(result.diagnostics, 'INVALID_HEADER', 'The UTF-8 JSON object must begin with an opening brace.', { start: 8, end: 8 });
-    return result;
+    return stop('INVALID_HEADER', 'The UTF-8 JSON object must begin with an opening brace.', { start: 8, end: 8 });
   }
 
-  let object: Record<string, unknown>;
-  try {
-    object = JSON.parse(utf8.decode(bytes.subarray(8, base)));
-  } catch {
-    report(result.diagnostics, 'INVALID_HEADER', 'The declared header is not a valid UTF-8 JSON object.', header);
-    return result;
-  }
   let finalBrace = base - 1;
   while (bytes[finalBrace] === 32) finalBrace--;
+  let object: Record<string, unknown>;
+  try {
+    object = JSON.parse(utf8.decode(bytes.subarray(8, finalBrace + 1)));
+  } catch {
+    return stop('INVALID_HEADER', 'The declared header is not a valid UTF-8 JSON object.', header);
+  }
   if (bytes[finalBrace] !== 125) {
-    report(result.diagnostics, 'INVALID_PADDING', 'Only space bytes may pad the JSON header.', { start: finalBrace, end: finalBrace });
-    return result;
+    return stop('INVALID_PADDING', 'Only space bytes may pad the JSON header.', { start: finalBrace, end: finalBrace });
   }
 
   const entries = new Map<string, Member>();
   for (const member of members(bytes, 8)) {
     const name = member.key;
     if (entries.has(name)) {
-      report(result.diagnostics, 'DUPLICATE_NAME', `Repeated key ${name} makes the tensor map ambiguous.`, member);
       // JSON.parse retains only the last declaration. An audit would misattribute bytes.
-      return result;
+      return stop('DUPLICATE_NAME', `Repeated key ${name} makes the tensor map ambiguous.`, member);
     }
     entries.set(name, member);
   }
@@ -339,7 +405,7 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
         id: 'metadata', name: 'Model metadata', start: member.start, end: member.end,
         colorIndex: 2, category: 'metadata', summary: 'Application-defined string metadata.',
       };
-      if (isRecord(value) && Object.values(value).every(v => typeof v === 'string')) {
+      if (isRecord(value)) {
         const keys = new Set<string>();
         metadata.fields = [];
         for (const field of members(bytes, member.valueStart)) {
@@ -347,12 +413,16 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
             report(result.diagnostics, 'DUPLICATE_FIELD', `Model metadata repeats key ${field.key}.`, field);
           }
           keys.add(field.key);
-          metadata.fields.push({
-            key: field.key,
-            value: String(value[field.key]),
-            offset: field.valueStart,
-            length: field.end - field.valueStart + 1,
-          });
+          const decoded = sourceField(bytes, field);
+          const entry: unknown = JSON.parse(decoded.value);
+          if (typeof entry !== 'string') {
+            report(result.diagnostics, 'INVALID_METADATA', 'Model metadata values must be strings.', field);
+          }
+          if (field.key === 'auto_map' || hasAutoMap(entry)) {
+            report(result.diagnostics, 'AUTO_MAP_HOOK', 'Model metadata contains an auto_map custom-code reference. Review the model configuration before enabling remote code.', field, 'warning');
+          }
+          if (typeof entry === 'string') decoded.value = entry;
+          metadata.fields.push(decoded);
         }
       } else {
         report(result.diagnostics, 'INVALID_METADATA', 'Model metadata must be a string-to-string map.', member);
@@ -367,9 +437,9 @@ export function parseSafeTensors(bytes: Uint8Array): ParsedFile {
       summary: `Storage declaration for tensor ${name}.`,
     };
     header.children!.push(descriptor);
-    data.tensors.push(readTensor(bytes, value, member, descriptor, result.diagnostics));
+    data.tensors.push(readTensor(bytes, member, value, descriptor, bytes.length - base, result.diagnostics));
   }
-  auditBuffer(data, base, bytes.length - base, result.diagnostics);
+  auditBuffer(bytes, data, base, result.diagnostics);
   for (const run of data.coverage) add(run.region);
   result.summary = `${data.tensors.length} tensors · ${size} header bytes · ${data.coveredBytes} of ${bytes.length - base} buffer bytes claimed.`;
   return result;
@@ -388,11 +458,11 @@ export function detectSafeTensors(bytes: Uint8Array, fileName?: string): boolean
   const parsed = parseSafeTensors(bytes);
   const data = parsed.data as ModelData;
   if (data.dataStart === null) return false;
-  if (!data.tensors.length) return named && !parsed.diagnostics.length;
-  if (!named) return parsed.diagnostics.length === 0;
+  if (!data.tensors.length || !named) {
+    return (named || data.tensors.length > 0) && !parsed.diagnostics.some(d => d.severity === 'error');
+  }
   // Recognize a named checkpoint whose storage declarations need forensic inspection.
   return data.tensors.some(tensor =>
-    tensor.dtype !== null && dtypeBits.has(tensor.dtype) && tensor.shape !== null &&
-    tensor.descriptor.fields?.some(field => field.key === 'data_offsets')
+    tensor.dtype !== null && dtypeBits.has(tensor.dtype) && tensor.shape !== null && tensor.hasOffsetPair
   );
 }
