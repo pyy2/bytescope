@@ -1,7 +1,7 @@
 import React from 'react';
 import { cleanup, render } from '@testing-library/react';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { getAllFormats } from '../registry';
+import { detectFormat, getAllFormats } from '../registry';
 
 beforeAll(() => {
   if (typeof URL.createObjectURL !== 'function') {
@@ -12,11 +12,11 @@ beforeAll(() => {
   }
 });
 
-describe('all 51 format plugins end-to-end integration & truncation fuzzing', () => {
+describe('all 57 format plugins end-to-end integration & truncation fuzzing', () => {
   const formats = getAllFormats();
 
-  it('auto-discovers all 51 format plugins via import.meta.glob', () => {
-    expect(formats.length).toBe(51);
+  it('auto-discovers all 57 format plugins via import.meta.glob', () => {
+    expect(formats.length).toBe(57);
   });
 
   it('builds, parses valid byte bounds, and renders every Lens across all built-in samples', () => {
@@ -58,10 +58,10 @@ describe('all 51 format plugins end-to-end integration & truncation fuzzing', ()
       }
     }
 
-    expect(totalSamples).toBeGreaterThanOrEqual(95);
+    expect(totalSamples).toBeGreaterThanOrEqual(110);
   });
 
-  it('survives arbitrary truncation slices across all 51 formats without throwing', () => {
+  it('survives arbitrary truncation slices across all 57 formats without throwing', () => {
     for (const fmt of formats) {
       const sample = fmt.samples[0];
       const full = sample.build();
@@ -72,5 +72,26 @@ describe('all 51 format plugins end-to-end integration & truncation fuzzing', ()
         expect(() => fmt.parse(slice, sample.fileName), `${fmt.id} parse(${len})`).not.toThrow();
       }
     }
+  });
+
+  it('avoids cross-format detection collisions between ZIP, PyTorch, Keras, Pickle, TFLite, NumPy, and GGUF', () => {
+    const byId = new Map(formats.map((f) => [f.id, f]));
+    const check = (id: string, withName: boolean) => {
+      const fmt = byId.get(id)!;
+      const sample = fmt.samples[0];
+      const bytes = sample.build();
+      const detected = detectFormat(bytes, withName ? sample.fileName : undefined);
+      expect(detected.id, `${id} (withName=${withName})`).toBe(id);
+    };
+
+    check('zip', false);
+    check('pytorch', true);
+    check('pytorch', false);
+    check('keras', true);
+    check('keras', false);
+    check('pickle', false);
+    check('tflite', false);
+    check('npy', false);
+    check('gguf', false);
   });
 });
